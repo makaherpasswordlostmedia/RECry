@@ -67,7 +67,7 @@ jobs:
           # clang instead of GCC: no -fno-lifetime-dse / -fpermissive. Engine classes zero themselves in operator new
           # (malloc+memset); clang does not delete that store, but keep the guard against future LLVM changes.
           add_compile_options("-ffile-prefix-map=${SRC}=.")
-          set(_cxx "-fno-strict-aliasing -fsigned-char -Wno-c++11-narrowing -Wno-deprecated-declarations -Wno-write-strings -Wno-register -Wno-format-security -Wno-everything -fno-delete-null-pointer-checks")
+          set(_cxx "-fno-strict-aliasing -fsigned-char -Wno-c++11-narrowing -Wno-deprecated-declarations -Wno-write-strings -Wno-register -Wno-format-security -Wno-everything -fno-delete-null-pointer-checks -fms-extensions -fdeclspec -fdelayed-template-parsing -Wno-microsoft")
           set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${_cxx}")
           set(CMAKE_OBJCXX_FLAGS "${CMAKE_OBJCXX_FLAGS} ${_cxx}")
           set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fno-strict-aliasing -fsigned-char -w")
@@ -76,7 +76,7 @@ jobs:
             set(CMAKE_${L}_FLAGS "${CMAKE_${L}_FLAGS} -include ${IOS}/shim/ios_compat.h")
           endforeach()
           add_definitions(-DLINUX -DNO_ASM -DNOT_USE_DIVX_SDK -DCRY_PORT_UNIX -DCRY_STATIC_BUILD -DCRY_PORT_NO_NETWORK
-                          -DFARCRY_IOS_GLES2 -DFARCRY_IOS)
+                          -DFARCRY_IOS_GLES2 -DFARCRY_IOS -DNOT_USE_ASE_SDK)
 
           include_directories(
             ${IOS}/shim ${IOS}/shim/malloc_compat ${IOS}/port
@@ -1762,6 +1762,83 @@ jobs:
                   f.write(_s)
               print("  GLSystem.cpp: overlay hook added")
 
+          # ------------------------------------------------------------------ clang / 32-bit Darwin source fixes
+          import re
+
+
+          def ci_files(rel):
+              d, name = os.path.split(rel)
+              full = os.path.join(root, d)
+              return [os.path.join(d, f) for f in sorted(os.listdir(full)) if f.lower() == name.lower()]
+
+
+          def fix(rel, edits, all_case_variants=True):
+              """edits: list of (pattern, replacement, regex?) applied exactly once per file that carries the file marker FARCRY_IOS."""
+              for r in (ci_files(rel) if all_case_variants else [rel]):
+                  path = os.path.join(root, r)
+                  with open(path, encoding="utf-8", errors="surrogateescape", newline="") as f:
+                      src = f.read()
+                  crlf = "\r\n" in src
+                  if crlf:
+                      src = src.replace("\r\n", "\n")
+                  if "FARCRY_IOS" in src:
+                      print(f"  {r}: already patched")
+                      continue
+                  for old, new, rx in edits:
+                      if rx:
+                          src, n = re.subn(old, new, src, count=0)
+                      else:
+                          n = src.count(old)
+                          src = src.replace(old, new)
+                      if n != 1:
+                          sys.exit(f"{r}: anchor found {n} times (need exactly 1): {old!r}")
+                  if crlf:
+                      src = src.replace("\n", "\r\n")
+                  with open(path, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
+                      f.write(src)
+                  changed.append(r)
+                  print(f"  {r}: {len(edits)} edit(s)")
+
+
+          IOSC = "defined(FARCRY_IOS)"
+          # 32-bit Darwin uses the fixed-width typedefs of Linux64Specific.h but Win32 pointer-sized integer types
+          fix("CryCommon/platform.h", [("#if defined(LINUX64)\n#include <Linux64Specific.h>\n#define _CPU_AMD64\n#endif\n",
+              "#if defined(LINUX64)\n#include <Linux64Specific.h>\n#define _CPU_AMD64\n#elif defined(FARCRY_IOS)\n#include <Linux64Specific.h>\n#endif\n", False)])
+          fix("CryCommon/Linux64Specific.h", [
+              (r"typedef uint64\s+DWORD_PTR;", "#if defined(FARCRY_IOS)\ntypedef unsigned long DWORD_PTR;\n#else\ntypedef uint64 DWORD_PTR;\n#endif", True),
+              (r"typedef intptr_t INT_PTR, \*PINT_PTR;", "#if defined(FARCRY_IOS)\ntypedef int INT_PTR, *PINT_PTR;\n#else\ntypedef intptr_t INT_PTR, *PINT_PTR;\n#endif", True),
+              (r"typedef uintptr_t UINT_PTR, \*PUINT_PTR;", "#if defined(FARCRY_IOS)\ntypedef unsigned int UINT_PTR, *PUINT_PTR;\n#else\ntypedef uintptr_t UINT_PTR, *PUINT_PTR;\n#endif", True)])
+          fix("CryCommon/LinuxSpecific.h", [('#define __TIMESTAMP__ __DATE__" "__TIME__', '#define __TIMESTAMP__ __DATE__ " " __TIME__ /* FARCRY_IOS: C++11 literal-operator parse */', False)])
+          fix("CryCommon/Cry_Math.h", [("#if defined(LINUX64)\ninline int64 iszero(intptr_t x)",
+              "#if defined(FARCRY_IOS)\ninline int iszero(long x) { return iszero((int)x); }   // intptr_t is long on armv7 Darwin: avoids an ambiguous call\n#endif\n\n#if defined(LINUX64)\ninline int64 iszero(intptr_t x)", False)])
+          fix("CryPhysics/utils.h", [("#elif defined(LINUX32)\n", "#elif defined(LINUX32) || defined(FARCRY_IOS)\n", False)])
+          fix("CrySystem/CPUDetect.h", [("#if defined(LINUX32)\n\treturn false;\n#else\n\t_asm", "#if defined(LINUX32) || defined(FARCRY_IOS)\n\treturn false;\n#else\n\t_asm", False)])
+          fix("CrySystem/MTSafeAllocator.h", [
+              ("std::_Construct(_Ptr, _Val);", "::new((void*)_Ptr) _Ty(_Val);   /* FARCRY_IOS: no libstdc++ internals */", False),
+              ("std::_Destroy(_Ptr);", "_Ptr->~_Ty();", False)])
+          fix("CryCommon/ISystem.h", [("struct XDOM::IXMLDOMDocument;", "namespace XDOM { struct IXMLDOMDocument; }   // FARCRY_IOS", False)])
+          fix("CryMovie/AnimSplineTrack.h", [
+              ("virtual EAnimTrackType GetType() { assert(0); return 0; }", "virtual EAnimTrackType GetType() { assert(0); return (EAnimTrackType)0; }   // FARCRY_IOS", False),
+              ("virtual EAnimValue GetValueType() { assert(0); return 0; }", "virtual EAnimValue GetValueType() { assert(0); return (EAnimValue)0; }", False)])
+          fix("CryGame/GameActionInput.cpp", [("#if defined(LINUX64)\n\tchar *sActionMapName=va_arg", "#if defined(LINUX64) || defined(FARCRY_IOS)\n\tchar *sActionMapName=va_arg", False)], False)
+          fix("CryNetwork/Network.cpp", [("m_neNetErrors[n].sErrorDescription!='\\0'", "m_neNetErrors[n].sErrorDescription!=0 /* FARCRY_IOS */", False)], False)
+          fix("CryGame/XVehicle.cpp", [('#pragma message( "Warning: Preloading of render resources is not implemented in " __FUNCTION__ )', "// FARCRY_IOS: pragma message dropped", False)], False)
+          fix("CryPhysics/physicalentity.cpp", [("new (CPhysicalEntity*[m_nCollidersAlloc+=8])", "new CPhysicalEntity*[m_nCollidersAlloc+=8] /* FARCRY_IOS */", False)], False)
+          fix("CryGame/GameMods.cpp", [("\tRemoveCRLF(sModName);", "\tRemoveCRLF((char*)sModName); /* FARCRY_IOS */", False)], False)
+          fix("Cry3DEngine/LMSerializationManager2.h", [("\t\t\tUVSetHeader::UVSetHeader();\n", "\t\t\t/* FARCRY_IOS: explicit base-constructor call removed (the base is constructed implicitly) */\n", False)])
+          fix("CrySystem/CryPak.cpp", [("#ifdef LINUX\n#include <sys/dir.h>\n", "#ifdef LINUX\n#if !defined(__APPLE__)\n#include <sys/dir.h>\n#endif /* FARCRY_IOS */\n", False)], False)
+          # System.h returns CCryPak* as ICryPak* while CCryPak is incomplete in some translation units: define it out of line
+          fix("CrySystem/System.h", [(r"ICryPak(\s+)\*GetIPak\(\)\{ return m_pIPak; \}", "ICryPak *GetIPak(); /* FARCRY_IOS: defined in System.cpp, where CCryPak is complete */", True)], False)
+          _p = os.path.join(root, "CrySystem/System.cpp")
+          with open(_p, encoding="utf-8", errors="surrogateescape", newline="") as f:
+              _s = f.read()
+          if "FARCRY_IOS" not in _s:
+              nl = "\r\n" if "\r\n" in _s else "\n"
+              _s += nl + "// FARCRY_IOS: see System.h" + nl + "ICryPak *CSystem::GetIPak() { return m_pIPak; }" + nl
+              with open(_p, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
+                  f.write(_s)
+              print("  CrySystem/System.cpp: GetIPak defined")
+
           print("patched files:", ", ".join(changed) if changed else "none (already patched)")
           EOF_FILE_23
           cat > ios-legacy/shim/ios_compat.h <<'EOF_FILE_24'
@@ -1775,6 +1852,9 @@ jobs:
           #include <mach/mach_time.h>
           #include <pthread.h>
           #include <stdint.h>
+          #ifndef __cplusplus
+          typedef int INT_PTR;   /* C sources (lua) use it; engine headers define it for C++ */
+          #endif
 
           #ifndef CLOCK_MONOTONIC     // SDK without <time.h> clock_gettime (iOS < 10)
           #define CLOCK_REALTIME            0
