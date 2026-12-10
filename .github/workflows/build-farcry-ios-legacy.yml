@@ -1,0 +1,2006 @@
+name: Build Far Cry (iOS 7+ armv7)
+# Self-contained: this single file generates everything under ios-legacy/ and patches the RECry sources.
+# Put it in .github/workflows/ of the RECry repo (nothing else needed), then Actions -> Run workflow.
+# Cross-compiles on Linux (Theos LLVM + iPhoneOS 9.3 SDK, patched SDL2). No game data is included in the IPA.
+on: workflow_dispatch
+permissions: { contents: read }
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - name: Host tools
+        run: sudo apt-get update && sudo apt-get install -y build-essential cmake ninja-build curl zip unzip xz-utils bzip2 git patch python3
+      - name: Generate ios-legacy files (everything is embedded in this workflow)
+        run: |
+          set -euo pipefail
+          mkdir -p ios-legacy ios-legacy/cmake ios-legacy/host ios-legacy/patches ios-legacy/port ios-legacy/resources ios-legacy/scripts ios-legacy/shim ios-legacy/shim/malloc_compat ios-legacy/shim/sys ios-legacy/tests
+          cat > ios-legacy/CMakeLists.txt <<'EOF_FILE_0'
+          # Far Cry (RECry engine) - iOS 7+ / armv7 (32-bit) build, cross-compiled from Linux with the Theos LLVM toolchain
+          # and the iPhoneOS 9.3 SDK (same setup as the C&C iOS-legacy port).
+          #   python3 -I ios-legacy/scripts/patch_engine.py .          # ES2 / Darwin source patches (idempotent)
+          #   ios-legacy/scripts/fetch_sdl.sh                           # SDL2 fetched + patched for iOS 7
+          #   cmake -S ios-legacy -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=$PWD/ios-legacy/cmake/ios-armv7-toolchain.cmake
+          cmake_minimum_required(VERSION 3.20)
+          project(farcry_ios_legacy C CXX OBJC OBJCXX)
+
+          foreach(L C CXX OBJC OBJCXX)
+            set(CMAKE_${L}_CREATE_STATIC_LIBRARY "<CMAKE_AR> qc <TARGET> <LINK_FLAGS> <OBJECTS>" "<CMAKE_RANLIB> <TARGET>")
+          endforeach()
+
+          set(CMAKE_CXX_STANDARD 11)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(CMAKE_CXX_EXTENSIONS ON)
+          set(CMAKE_C_STANDARD 99)
+          set(CMAKE_POSITION_INDEPENDENT_CODE OFF)
+          set(CMAKE_BUILD_TYPE Release CACHE STRING "")
+
+          get_filename_component(SRC "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)     # the RECry checkout
+          set(IOS "${CMAKE_CURRENT_LIST_DIR}")
+          set(PORT "${SRC}/port")
+          set(SDL_DIR "${IOS}/third_party/SDL")
+          if(NOT EXISTS "${SDL_DIR}/CMakeLists.txt")
+            message(FATAL_ERROR "Missing ${SDL_DIR}. Run ios-legacy/scripts/fetch_sdl.sh first.")
+          endif()
+          if(NOT EXISTS "${SRC}/RenderDll/XRenderGLES3/GLES2Shim.h" AND NOT EXISTS "${IOS}/port/GLES2Shim.h")
+            message(FATAL_ERROR "ios-legacy/port is incomplete")
+          endif()
+
+          # ---- SDL2: UIKit + OpenGL ES 2 + CoreAudio, static, no Metal (iOS 7 / A5-A6)
+          set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+          set(SDL_STATIC ON CACHE BOOL "" FORCE)
+          set(SDL_TEST OFF CACHE BOOL "" FORCE)
+          set(SDL_TESTS OFF CACHE BOOL "" FORCE)
+          set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
+          set(SDL2_DISABLE_INSTALL ON CACHE BOOL "" FORCE)
+          set(SDL_METAL OFF CACHE BOOL "" FORCE)
+          set(SDL_RENDER_METAL OFF CACHE BOOL "" FORCE)
+          set(SDL_VULKAN OFF CACHE BOOL "" FORCE)
+          set(SDL_HAPTIC OFF CACHE BOOL "" FORCE)
+          set(SDL_HIDAPI OFF CACHE BOOL "" FORCE)
+          set(SDL_AUDIO ON CACHE BOOL "" FORCE)
+          set(SDL_OPENGLES ON CACHE BOOL "" FORCE)
+          add_subdirectory("${SDL_DIR}" "${CMAKE_BINARY_DIR}/SDL2" EXCLUDE_FROM_ALL)
+
+          # ---- flags. ILP32: neither LINUX64 nor LINUX32 -> the engine's original 32-bit code paths.
+          # clang instead of GCC: no -fno-lifetime-dse / -fpermissive. Engine classes zero themselves in operator new
+          # (malloc+memset); clang does not delete that store, but keep the guard against future LLVM changes.
+          add_compile_options("-ffile-prefix-map=${SRC}=.")
+          set(_cxx "-fno-strict-aliasing -fsigned-char -Wno-c++11-narrowing -Wno-deprecated-declarations -Wno-write-strings -Wno-register -Wno-format-security -Wno-everything -fno-delete-null-pointer-checks")
+          set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${_cxx}")
+          set(CMAKE_OBJCXX_FLAGS "${CMAKE_OBJCXX_FLAGS} ${_cxx}")
+          set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fno-strict-aliasing -fsigned-char -w")
+          # SDK 9.3 lacks clock_gettime / sys/sysinfo.h / malloc.h: shim + forced include
+          foreach(L C CXX OBJC OBJCXX)
+            set(CMAKE_${L}_FLAGS "${CMAKE_${L}_FLAGS} -include ${IOS}/shim/ios_compat.h")
+          endforeach()
+          add_definitions(-DLINUX -DNO_ASM -DNOT_USE_DIVX_SDK -DCRY_PORT_UNIX -DCRY_STATIC_BUILD -DCRY_PORT_NO_NETWORK
+                          -DFARCRY_IOS_GLES2 -DFARCRY_IOS)
+
+          include_directories(
+            ${IOS}/shim ${IOS}/shim/malloc_compat ${IOS}/port
+            ${PORT}/shim ${PORT}/inc_all
+            ${SRC}
+            ${SRC}/CrySystem/zlib ${SRC}/CrySystem/XML/Expat ${SRC}/CryScriptSystem/LUA
+            ${SRC}/RenderDll/Common ${SRC}/RenderDll/Common/Shaders ${SRC}/RenderDll ${SRC}/RenderDll/XRenderOGL
+          )
+          include_directories(BEFORE ${SRC}/CryCommon ${SRC}/CrySystem ${SRC}/RenderDll ${SRC}/RenderDll/Common)
+          set(SDL_INC "${SDL_DIR}/include" "${SDL_DIR}/include/SDL2")   # real SDL2 headers (port/third_party/SDL2 is a partial copy)
+
+          # ---- third-party code that is part of the engine source
+          file(GLOB_RECURSE FT_SRC
+            ${SRC}/CryFont/FreeType2/src/base/*.c ${SRC}/CryFont/FreeType2/src/autohint/*.c ${SRC}/CryFont/FreeType2/src/psaux/*.c
+            ${SRC}/CryFont/FreeType2/src/psnames/*.c ${SRC}/CryFont/FreeType2/src/pshinter/*.c ${SRC}/CryFont/FreeType2/src/raster/*.c
+            ${SRC}/CryFont/FreeType2/src/sfnt/*.c ${SRC}/CryFont/FreeType2/src/smooth/*.c ${SRC}/CryFont/FreeType2/src/truetype/*.c
+            ${SRC}/CryFont/FreeType2/src/winfonts/*.c)
+          list(FILTER FT_SRC EXCLUDE REGEX "/(ftexcept|ftmac|ftbdf|ftsysio|ftsysmem)\\.c$")
+          list(FILTER FT_SRC EXCLUDE REGEX "/(base/ftbase|winfonts/winfnt|pshinter/pshinter|psnames/psnames|psaux/psaux|autohint/autohint|truetype/truetype|sfnt/sfnt|smooth/smooth|raster/raster)\\.c$")
+          add_library(freetype STATIC ${FT_SRC})
+          target_include_directories(freetype PUBLIC ${SRC}/CryFont/FreeType2/include)
+          target_compile_definitions(freetype PUBLIC FT2_BUILD_LIBRARY)
+          file(GLOB ZLIB_SRC ${SRC}/CrySystem/zlib/*.c)
+          file(GLOB EXPAT_SRC ${SRC}/CrySystem/XML/Expat/*.c)
+          list(FILTER EXPAT_SRC EXCLUDE REGEX "xmltok_(impl|ns)\\.c$")
+          add_library(cry_zlib STATIC ${ZLIB_SRC})
+          target_compile_definitions(cry_zlib PRIVATE HAVE_UNISTD_H)
+          add_library(cry_expat STATIC ${EXPAT_SRC})
+          add_library(cry_md5 STATIC ${SRC}/CrySystem/md5.c)
+          file(GLOB LUA_SRC ${SRC}/CryScriptSystem/LUA/*.c ${SRC}/CryScriptSystem/LUA/lib/*.c ${SRC}/CryScriptSystem/vectorlib.c)
+          list(FILTER LUA_SRC EXCLUDE REGEX "ltests\\.c$")
+          add_library(cry_lua STATIC ${LUA_SRC})
+          target_compile_definitions(cry_lua PRIVATE _CRT_SECURE_NO_WARNINGS)
+
+          # ---- engine modules (same lists as the Linux CMakeLists.txt)
+          file(GLOB CRYSYSTEM_SRC ${SRC}/CrySystem/*.cpp ${SRC}/CrySystem/XML/*.cpp)
+          list(FILTER CRYSYSTEM_SRC EXCLUDE REGEX "(^|/)(SystemWin32|SourceSafeHelper|DownloadManager|HTTPDownloader|Mailer)\\.cpp$")
+          file(GLOB CRYGAME_SRC ${SRC}/CryGame/*.cpp)
+          file(GLOB CRYMOVIE_SRC ${SRC}/CryMovie/*.cpp)
+          file(GLOB CRY3DENGINE_SRC ${SRC}/Cry3DEngine/*.cpp)
+          file(GLOB CRYENTITY_SRC ${SRC}/CryEntitySystem/*.cpp)
+          file(GLOB CRYANIM_SRC ${SRC}/CryAnimation/*.cpp)
+          file(GLOB CRYPHYS_SRC ${SRC}/CryPhysics/*.cpp)
+          set_source_files_properties(${CRYPHYS_SRC} PROPERTIES COMPILE_DEFINITIONS RECRY_PHYSICS_MINMAX)
+          file(GLOB CRYAI_SRC ${SRC}/CryAISystem/*.cpp)
+          file(GLOB CRYFONT_SRC ${SRC}/CryFont/*.cpp)
+          list(FILTER CRYFONT_SRC EXCLUDE REGEX "/CryPakIO\\.cpp$")
+          file(GLOB CRYSCRIPT_SRC ${SRC}/CryScriptSystem/*.cpp)
+          set(CRYINPUT_SRC ${SRC}/CryInput/CryInput.cpp ${SRC}/CryInput/Input.cpp ${SRC}/CryInput/XActionMap.cpp ${SRC}/CryInput/XActionMapManager.cpp ${SRC}/CryInput/SDLDevices.cpp)
+          set(CRYNETWORK_SRC CryNetwork Network Server Client ClientLocal ServerSlot ClientStateMachine ServerStateMachine RConSystem
+              ServerSnooper NETServerSnooper DatagramSocket CompressionHelper StaticCharCompressor DefenceWall CCPEndpoint CTPEndpoint CTPEndpointGNB)
+          list(TRANSFORM CRYNETWORK_SRC PREPEND ${SRC}/CryNetwork/)
+          list(TRANSFORM CRYNETWORK_SRC APPEND .cpp)
+
+          # ---- renderer
+          file(GLOB_RECURSE RENDERCOMMON_SRC ${SRC}/RenderDll/Common/*.cpp)
+          list(FILTER RENDERCOMMON_SRC EXCLUDE REGEX "/XRenderD3D|/Shaders/cg|/NVParse")
+          file(GLOB RENDERGLES3_SRC ${SRC}/RenderDll/XRenderGLES3/*.cpp)
+          list(FILTER RENDERGLES3_SRC EXCLUDE REGEX "(GL_OutSpace|GL_Combiners|state_to_nvparse_text)\\.cpp$")
+          set(ETCPAK_DIR ${SRC}/third_party/etcpak)
+          set(ETCPAK_SRC ${ETCPAK_DIR}/ProcessRGB.cpp ${ETCPAK_DIR}/Tables.cpp ${ETCPAK_DIR}/Dither.cpp)
+          add_library(recry_gles3 OBJECT ${RENDERCOMMON_SRC} ${RENDERGLES3_SRC} ${ETCPAK_SRC}
+                      ${IOS}/port/GLES2Shim.cpp ${IOS}/port/GLES2Present.cpp ${IOS}/port/GLES2Overlay.cpp)
+          set_source_files_properties(${ETCPAK_SRC} PROPERTIES COMPILE_OPTIONS "-O3;-w")
+          target_compile_definitions(recry_gles3 PRIVATE OPENGL _RENDERER GLES3_RENDERER FARCRY_GLES3 NOT_USE_UBICOM_SDK NOT_USE_PUNKBUSTER_SDK)
+          # gles3_compat provides <GLES3/gl3.h> for the renderer's function table (declarations only; every entry point is
+          # looked up at run time). GLES2Present.cpp uses Apple's <OpenGLES/ES2/gl.h> and must not see it.
+          target_include_directories(recry_gles3 PRIVATE ${ETCPAK_DIR} ${SRC}/RenderDll/XRenderGLES3 ${SRC}/CryFont/FreeType2/include ${SDL_INC})
+          target_include_directories(recry_gles3 PRIVATE ${PORT}/gles3_compat ${PORT}/third_party)
+          set_source_files_properties(${IOS}/port/GLES2Present.cpp ${IOS}/port/GLES2Overlay.cpp PROPERTIES INCLUDE_DIRECTORIES "${SDL_INC};${IOS}/port")
+
+          # ---- the game
+          add_executable(FarCry
+            ${IOS}/port/IOSMain.cpp ${IOS}/port/IOSTouch.cpp ${IOS}/port/ios_paths.mm ${IOS}/port/PortSamplerStub.cpp
+            ${IOS}/host/ios_availability_stub.m ${IOS}/host/libcxx_compat.cpp
+            ${PORT}/platform/SystemUnix.cpp ${PORT}/platform/HTTPDownloaderStub.cpp ${PORT}/platform/SDL2Sound.cpp
+            ${PORT}/third_party/stb/stb_vorbis.c
+            ${SRC}/CrySystem/DownloadManager.cpp
+            ${CRYSYSTEM_SRC} ${CRYGAME_SRC} ${CRYMOVIE_SRC} ${CRY3DENGINE_SRC} ${CRYENTITY_SRC}
+            ${CRYANIM_SRC} ${CRYPHYS_SRC} ${CRYAI_SRC} ${CRYFONT_SRC} ${CRYSCRIPT_SRC}
+            ${CRYINPUT_SRC} ${CRYNETWORK_SRC} $<TARGET_OBJECTS:recry_gles3>)
+          target_compile_definitions(FarCry PRIVATE FARCRY_GLES3 NOT_USE_UBICOM_SDK NOT_USE_PUNKBUSTER_SDK)
+          target_include_directories(FarCry PRIVATE ${SRC}/CryFont/FreeType2/include ${SDL_INC} ${PORT}/third_party ${PORT}/compat)
+          set_source_files_properties(${IOS}/port/ios_paths.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+          # the Linux build links libstdc++ statically; here libc++ comes from the SDK
+          target_link_libraries(FarCry PRIVATE SDL2main SDL2-static freetype cry_zlib cry_expat cry_lua cry_md5
+            "-framework UIKit" "-framework Foundation" "-framework OpenGLES" "-framework QuartzCore"
+            "-framework CoreGraphics" "-framework AudioToolbox" "-framework CoreAudio" "-framework CoreMotion"
+            "-framework CoreFoundation" "-framework AVFoundation" "-framework CoreVideo" "-framework CoreMedia"
+            "-weak_framework GameController" "-Wl,-dead_strip" "-Wl,-map,${CMAKE_BINARY_DIR}/FarCry.map" c++)
+          EOF_FILE_0
+          cat > ios-legacy/cmake/ios-armv7-toolchain.cmake <<'EOF_FILE_1'
+          # Toolchain: iOS armv7 (min iOS 7.0) cross-compiled from Linux.
+          # Needs: L1ghtmann LLVM iOS toolchain (Theos) + iPhoneOS 9.3 SDK.
+          #   IOS_TOOLCHAIN_BIN  = <theos>/toolchain/linux/iphone/bin   (or set THEOS)
+          #   IOS_SDK            = <theos>/sdks/iPhoneOS9.3.sdk          (or set THEOS)
+          # CMake's own iOS platform module needs an Apple SDK name (fails on Linux): use Darwin and flag IOS ourselves.
+          set(CMAKE_SYSTEM_NAME Darwin)
+          set(IOS TRUE)
+          set(CMAKE_SYSTEM_PROCESSOR armv7)
+          set(CMAKE_OSX_ARCHITECTURES armv7 CACHE STRING "" FORCE)
+
+          if(NOT IOS_TOOLCHAIN_BIN)
+            if(DEFINED ENV{IOS_TOOLCHAIN_BIN})
+              set(IOS_TOOLCHAIN_BIN $ENV{IOS_TOOLCHAIN_BIN})
+            elseif(DEFINED ENV{THEOS})
+              set(IOS_TOOLCHAIN_BIN $ENV{THEOS}/toolchain/linux/iphone/bin)
+            endif()
+          endif()
+          if(NOT IOS_SDK)
+            if(DEFINED ENV{IOS_SDK})
+              set(IOS_SDK $ENV{IOS_SDK})
+            elseif(DEFINED ENV{THEOS})
+              set(IOS_SDK $ENV{THEOS}/sdks/iPhoneOS9.3.sdk)
+            endif()
+          endif()
+          if(NOT IOS_TOOLCHAIN_BIN OR NOT IOS_SDK)
+            message(FATAL_ERROR "Set THEOS, or IOS_TOOLCHAIN_BIN and IOS_SDK")
+          endif()
+
+          set(CMAKE_SYSROOT ${IOS_SDK})
+          set(CMAKE_OSX_SYSROOT ${IOS_SDK} CACHE PATH "" FORCE)
+          set(CMAKE_C_COMPILER   ${IOS_TOOLCHAIN_BIN}/clang)
+          set(CMAKE_CXX_COMPILER ${IOS_TOOLCHAIN_BIN}/clang++)
+          set(CMAKE_OBJC_COMPILER   ${IOS_TOOLCHAIN_BIN}/clang)
+          set(CMAKE_OBJCXX_COMPILER ${IOS_TOOLCHAIN_BIN}/clang++)
+          foreach(L C CXX OBJC OBJCXX)
+            set(CMAKE_${L}_COMPILER_WORKS TRUE)
+            set(CMAKE_${L}_COMPILER_TARGET armv7-apple-ios7.0)
+          endforeach()
+          find_program(IOS_AR     NAMES llvm-ar ar         HINTS ${IOS_TOOLCHAIN_BIN} NO_DEFAULT_PATH)
+          find_program(IOS_RANLIB NAMES llvm-ranlib ranlib HINTS ${IOS_TOOLCHAIN_BIN} NO_DEFAULT_PATH)
+          find_program(IOS_AR     NAMES llvm-ar ar)
+          find_program(IOS_RANLIB NAMES llvm-ranlib ranlib)
+          set(CMAKE_AR ${IOS_AR} CACHE FILEPATH "" FORCE)
+          set(CMAKE_RANLIB ${IOS_RANLIB} CACHE FILEPATH "" FORCE)
+
+          # Optional: ld64 (cctools-port / ld64.lld) if clang can't find the linker itself.
+          if(DEFINED ENV{IOS_LD})
+            set(_ld "-fuse-ld=$ENV{IOS_LD}")
+          endif()
+
+          # 9.3 SDK module maps confuse modern clang.
+          set(_common "-arch armv7 -miphoneos-version-min=7.0 -isysroot ${IOS_SDK} -fno-modules -fno-implicit-modules -fno-implicit-module-maps -Wno-deprecated-declarations -Wno-error")
+          set(CMAKE_C_FLAGS_INIT   "${_common}")
+          # Toolchain's libc++ 19 headers lack __config_site; use the SDK's own libc++ headers (match the SDK's libc++.dylib).
+          set(_cxxinc "")
+          if(EXISTS ${IOS_SDK}/usr/include/c++/v1)
+            set(_cxxinc "-nostdinc++ -isystem ${IOS_SDK}/usr/include/c++/v1")
+          endif()
+          set(CMAKE_CXX_FLAGS_INIT "${_common} -stdlib=libc++ ${_cxxinc}")
+          set(CMAKE_OBJC_FLAGS_INIT   "${_common}")
+          set(CMAKE_OBJCXX_FLAGS_INIT "${_common} -stdlib=libc++ ${_cxxinc}")
+          set(CMAKE_EXE_LINKER_FLAGS_INIT "-arch armv7 -miphoneos-version-min=7.0 -isysroot ${IOS_SDK} ${_ld}")
+          # Platform/Darwin.cmake forces libtool for static libs (absent on Linux) and overwrites anything set here,
+          # which made EVERY try_compile (check_function_exists, pthreads, ...) fail. A rules override is loaded after
+          # the platform module and is propagated into try_compile projects, so use plain ar+ranlib there.
+          set(CMAKE_USER_MAKE_RULES_OVERRIDE ${CMAKE_CURRENT_LIST_DIR}/ios-rules-override.cmake)
+          set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+          set(CMAKE_FIND_ROOT_PATH ${IOS_SDK})
+          set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+          EOF_FILE_1
+          cat > ios-legacy/cmake/ios-rules-override.cmake <<'EOF_FILE_2'
+          foreach(L C CXX OBJC OBJCXX)
+            set(CMAKE_${L}_CREATE_STATIC_LIBRARY "<CMAKE_AR> qc <TARGET> <LINK_FLAGS> <OBJECTS>" "<CMAKE_RANLIB> <TARGET>")
+          endforeach()
+          EOF_FILE_2
+          cat > ios-legacy/host/ios_availability_stub.m <<'EOF_FILE_3'
+          /*
+           * ___isPlatformVersionAtLeast is a compiler-rt builtin clang emits for
+           * @available(...)/API_AVAILABLE checks. This toolchain's prebuilt
+           * libSDL2.a was compiled against a clang that assumes it's always
+           * present at link time (normally supplied by Apple's compiler-rt on a
+           * real Xcode toolchain), but this bare Linux->iOS cross-toolchain
+           * doesn't ship a compiler-rt archive at all - so the symbol is simply
+           * never linked in.
+           *
+           * Both call sites that need it (SDL_HideHomeIndicatorHintChanged and
+           * UIKit_ShowMessageBoxAlertController, both in SDL2's UIKit backend)
+           * only use it to guard iOS 11+/13+ API calls. Since this whole build
+           * targets iPhoneOS 9.3, any real OS this binary ever runs on that is
+           * newer than 9.3 should still report "yes, at least" for those
+           * checks correctly - so a full platform/version parser isn't needed,
+           * just something that answers consistently with the real runtime
+           * version already available via -[UIDevice systemVersion].
+           *
+           * Clang's ABI for this builtin (see clang/lib/CodeGen/CGObjC.cpp,
+           * EmitAvailabilityCheck): int32_t platform, then three components
+           * (major, minor, subminor) of the version being checked against.
+           * Returning 1 when the running OS's version >= the requested version
+           * matches real semantics; the SDL call sites already gate their own
+           * logic on this, so this stub just needs to answer correctly rather
+           * than unconditionally return true.
+           */
+          #import <UIKit/UIKit.h>
+
+          int32_t __isPlatformVersionAtLeast(int32_t platform, int32_t major, int32_t minor, int32_t subminor) {
+              (void)platform; /* single-platform (iOS) build; ignore platform id */
+
+              NSString *sysVersion = [[UIDevice currentDevice] systemVersion];
+              NSArray<NSString *> *parts = [sysVersion componentsSeparatedByString:@"."];
+
+              int32_t runningMajor = parts.count > 0 ? [parts[0] intValue] : 0;
+              int32_t runningMinor = parts.count > 1 ? [parts[1] intValue] : 0;
+              int32_t runningSubminor = parts.count > 2 ? [parts[2] intValue] : 0;
+
+              if (runningMajor != major) return runningMajor > major;
+              if (runningMinor != minor) return runningMinor > minor;
+              return runningSubminor >= subminor;
+          }
+          EOF_FILE_3
+          cat > ios-legacy/host/libcxx_compat.cpp <<'EOF_FILE_4'
+          // libc++ 19 headers (Theos toolchain) call std::__libcpp_verbose_abort() from inline helpers such as
+          // __throw_length_error / __throw_bad_array_new_length. It lives in libc++ >= 15, but the iPhoneOS 9.3 SDK
+          // libc++.dylib (the one that actually ships on iOS 7-9) does not have it, so provide it here.
+          // Deliberately includes no libc++ header: the declaration there is noexcept/availability-annotated.
+          #include <stdarg.h>
+          #include <stdio.h>
+
+          extern "C" void abort(void) __attribute__((noreturn));
+
+          namespace std {
+          inline namespace __1 {
+          __attribute__((noreturn, visibility("default")))
+          void __libcpp_verbose_abort(const char *format, ...) noexcept
+          {
+          	va_list ap;
+          	va_start(ap, format);
+          	fputs("libc++ abort: ", stderr);
+          	vfprintf(stderr, format, ap);
+          	va_end(ap);
+          	abort();
+          }
+          } // namespace __1
+          } // namespace std
+          EOF_FILE_4
+          cat > ios-legacy/patches/sdl2-ios7.patch <<'EOF_FILE_5'
+          diff -ruN a/CMakeLists.txt b/CMakeLists.txt
+          --- a/CMakeLists.txt	2026-11-10 05:41:22.490892773 +0000
+          +++ b/CMakeLists.txt	2026-11-10 05:41:22.495429990 +0000
+          @@ -2095,7 +2095,7 @@
+             # !!! FIXME: we need Carbon for some very old API calls in
+             # !!! FIXME:  src/video/cocoa/SDL_cocoakeyboard.c, but we should figure out
+             # !!! FIXME:  how to dump those.
+          -  if(MACOS)
+          +  if(MACOS AND NOT IOS)
+               set(SDL_FRAMEWORK_COCOA 1)
+               set(SDL_FRAMEWORK_CARBON 1)
+             endif()
+          @@ -2140,8 +2140,9 @@
+             if(SDL_JOYSTICK)
+               file(GLOB MFI_JOYSTICK_SOURCES ${SDL2_SOURCE_DIR}/src/joystick/iphoneos/*.m)
+               if(IOS OR TVOS OR VISIONOS OR WATCHOS)
+          -      file(GLOB JOYSTICK_SOURCES ${SDL2_SOURCE_DIR}/src/joystick/steam/*.c)
+          -      set(SDL_JOYSTICK_MFI 1)
+          +      file(GLOB JOYSTICK_SOURCES ${SDL2_SOURCE_DIR}/src/joystick/steam/*.c ${SDL2_SOURCE_DIR}/src/joystick/dummy/*.c)
+          +      set(SDL_JOYSTICK_DUMMY 1)
+          +      set(MFI_JOYSTICK_SOURCES "")
+                 if(IOS OR VISIONOS OR WATCHOS)
+                   set(SDL_FRAMEWORK_COREMOTION 1)
+                 endif()
+          @@ -2350,7 +2351,7 @@
+             endif()
+             if(SDL_FRAMEWORK_COREMOTION)
+               list(APPEND PKGCONFIG_LDFLAGS "-Wl,-framework,CoreMotion")
+          -    list(APPEND CMAKE_LIBS "$<LINK_LIBRARY:FRAMEWORK,Coremotion>")
+          +    list(APPEND CMAKE_LIBS "$<LINK_LIBRARY:FRAMEWORK,CoreMotion>")
+             endif()
+             if(SDL_FRAMEWORK_FOUNDATION)
+               list(APPEND PKGCONFIG_LDFLAGS "-Wl,-framework,Foundation")
+          diff -ruN a/src/audio/coreaudio/SDL_coreaudio.m b/src/audio/coreaudio/SDL_coreaudio.m
+          --- a/src/audio/coreaudio/SDL_coreaudio.m	2026-11-10 05:41:22.501202592 +0000
+          +++ b/src/audio/coreaudio/SDL_coreaudio.m	2026-11-10 10:46:57.243164976 +0000
+          @@ -418,22 +418,22 @@
+                       options |= 0x4; /* AVAudioSessionCategoryOptionAllowBluetooth; */
+                   }
+                   if (category == AVAudioSessionCategoryPlayAndRecord) {
+          -            options |= AVAudioSessionCategoryOptionAllowBluetoothA2DP |
+          -                       AVAudioSessionCategoryOptionAllowAirPlay;
+          +            options |= 0x20 /* AllowBluetoothA2DP, iOS 10 */ |
+          +                       0x40 /* AllowAirPlay, iOS 10 */;
+                   }
+                   if (category == AVAudioSessionCategoryPlayback ||
+                       category == AVAudioSessionCategoryPlayAndRecord) {
+                       options |= AVAudioSessionCategoryOptionDuckOthers;
+                   }
+           
+          -        if ([session respondsToSelector:@selector(setCategory:mode:options:error:)]) {
+          +        if ([session respondsToSelector:@selector(setCategory:withOptions:error:)]) {
+                       if (![session.category isEqualToString:category] || session.categoryOptions != options) {
+                           /* Stop the current session so we don't interrupt other application audio */
+                           pause_audio_devices();
+                           [session setActive:NO error:nil];
+                           session_active = NO;
+           
+          -                if (![session setCategory:category mode:mode options:options error:&err]) {
+          +                if (![session setCategory:category withOptions:options error:&err] /* mode variant is iOS 10+ */) {
+                               NSString *desc = err.description;
+                               SDL_SetError("Could not set Audio Session category: %s", desc.UTF8String);
+                               return NO;
+          diff -ruN a/src/joystick/SDL_joystick.c b/src/joystick/SDL_joystick.c
+          --- a/src/joystick/SDL_joystick.c	2026-11-10 05:41:22.274892760 +0000
+          +++ b/src/joystick/SDL_joystick.c	2026-11-10 05:41:22.338892764 +0000
+          @@ -73,9 +73,6 @@
+           #ifdef SDL_JOYSTICK_IOKIT
+               &SDL_DARWIN_JoystickDriver,
+           #endif
+          -#if (defined(__MACOSX__) || defined(__IPHONEOS__) || defined(__TVOS__)) && !defined(SDL_JOYSTICK_DISABLED)
+          -    &SDL_IOS_JoystickDriver,
+          -#endif
+           #ifdef SDL_JOYSTICK_ANDROID
+               &SDL_ANDROID_JoystickDriver,
+           #endif
+          @@ -3594,3 +3591,6 @@
+           }
+           
+           /* vi: set ts=4 sw=4 expandtab: */
+          +
+          +/* iOS build without the MFi driver: satisfy SDL_uikitview.m */
+          +int SDL_AppleTVRemoteOpenedAsJoystick = 0;
+          diff -ruN a/src/misc/ios/SDL_sysurl.m b/src/misc/ios/SDL_sysurl.m
+          --- a/src/misc/ios/SDL_sysurl.m	2026-11-10 05:41:21.898892738 +0000
+          +++ b/src/misc/ios/SDL_sysurl.m	2026-11-10 05:41:22.122892751 +0000
+          @@ -32,7 +32,7 @@
+                       return SDL_SetError("No handler registered for this type of URL");
+                   }
+                   if (@available(iOS 10.0, tvOS 10.0, *)) {
+          -            [[UIApplication sharedApplication] openURL:nsurl options:@{} completionHandler:^(BOOL success) {}];
+          +            [[UIApplication sharedApplication] openURL:nsurl];
+                   } else {
+                       #ifndef SDL_PLATFORM_VISIONOS   /* Fallback is never available in any version of VisionOS (but correct API always is). */
+                       [[UIApplication sharedApplication] openURL:nsurl];
+          diff -ruN a/src/video/uikit/SDL_uikitappdelegate.m b/src/video/uikit/SDL_uikitappdelegate.m
+          --- a/src/video/uikit/SDL_uikitappdelegate.m	2026-11-10 05:41:22.144030880 +0000
+          +++ b/src/video/uikit/SDL_uikitappdelegate.m	2026-11-10 05:41:22.146343310 +0000
+          @@ -34,7 +34,6 @@
+           #include "../../events/SDL_events_c.h"
+           
+           #if !TARGET_OS_TV
+          -#include <AvailabilityVersions.h>
+           
+           # ifndef __IPHONE_13_0
+           # define __IPHONE_13_0 130000
+          diff -ruN a/src/video/uikit/SDL_uikitmodes.m b/src/video/uikit/SDL_uikitmodes.m
+          --- a/src/video/uikit/SDL_uikitmodes.m	2026-11-10 05:41:22.163866508 +0000
+          +++ b/src/video/uikit/SDL_uikitmodes.m	2026-11-10 05:41:22.165778314 +0000
+          @@ -153,7 +153,7 @@
+                        * Estimate the DPI based on the screen scale multiplied by the base DPI for the device
+                        * type (e.g. based on iPhone 1 and iPad 1)
+                        */
+          -            float scale = (float)screen.nativeScale;
+          +            float scale = (float)([screen respondsToSelector:@selector(nativeScale)] ? screen.nativeScale : screen.scale); /* iOS 7: nativeScale is iOS 8+ */
+                       float defaultDPI;
+                       if (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad) {
+                           defaultDPI = 132.0f;
+          diff -ruN a/src/video/uikit/SDL_uikitviewcontroller.m b/src/video/uikit/SDL_uikitviewcontroller.m
+          --- a/src/video/uikit/SDL_uikitviewcontroller.m	2026-11-10 05:41:22.150892753 +0000
+          +++ b/src/video/uikit/SDL_uikitviewcontroller.m	2026-11-10 05:41:22.155932339 +0000
+          @@ -56,8 +56,8 @@
+           #pragma clang diagnostic push
+           #pragma clang diagnostic ignored "-Wunguarded-availability-new"
+                   if ([viewcontroller respondsToSelector:@selector(setNeedsUpdateOfHomeIndicatorAutoHidden)]) {
+          -            [viewcontroller setNeedsUpdateOfHomeIndicatorAutoHidden];
+          -            [viewcontroller setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
+          +            [viewcontroller performSelector:@selector(setNeedsUpdateOfHomeIndicatorAutoHidden)];
+          +            [viewcontroller performSelector:@selector(setNeedsUpdateOfScreenEdgesDeferringSystemGestures)];
+                   }
+           #pragma clang diagnostic pop
+               }
+          @@ -123,6 +123,7 @@
+                    * To enable this on phones, you should add the following line to Info.plist:
+                    * <key>CADisableMinimumFrameDurationOnPhone</key> <true/>
+                    */
+          +#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 150000
+                   if (@available(iOS 15.0, tvOS 15.0, *)) {
+                       SDL_DisplayMode mode;
+                       if (SDL_GetDesktopDisplayMode(0, &mode) == 0 && mode.refresh_rate > 60.0f) {
+          @@ -132,6 +133,7 @@
+                           [displayLink addToRunLoop:NSRunLoop.currentRunLoop forMode:NSDefaultRunLoopMode];
+                       }
+                   }
+          +#endif
+               }
+               return self;
+           }
+          diff -ruN a/src/video/uikit/SDL_uikitwindow.m b/src/video/uikit/SDL_uikitwindow.m
+          --- a/src/video/uikit/SDL_uikitwindow.m	2026-11-10 05:41:22.130892752 +0000
+          +++ b/src/video/uikit/SDL_uikitwindow.m	2026-11-10 05:41:22.136189322 +0000
+          @@ -367,7 +367,7 @@
+               CGFloat scale = 1.0;
+           
+               if (window->flags & SDL_WINDOW_ALLOW_HIGHDPI) {
+          -        scale = windata.uiwindow.screen.nativeScale;
+          +        scale = [windata.uiwindow.screen respondsToSelector:@selector(nativeScale)] ? windata.uiwindow.screen.nativeScale : windata.uiwindow.screen.scale; /* iOS 7 */
+               }
+           
+               /* Integer truncation of fractional values matches SDL_uikitmetalview and
+          EOF_FILE_5
+          cat > ios-legacy/port/GLES2Overlay.cpp <<'EOF_FILE_6'
+          // GLES2Overlay.cpp - translucent touch buttons + stick, flat-colour quads and a 3x5 pixel font. See IOSTouch.cpp for the layout.
+          #include "GLES2Overlay.h"
+          #include "GLES2Present.h"
+          #include "IOSTouch.h"
+          #include <SDL.h>
+          #include <string.h>
+          #include <vector>
+          #if defined(__APPLE__)
+          #include <OpenGLES/ES2/gl.h>
+          #include <OpenGLES/ES2/glext.h>
+          #else
+          #include <GLES3/gl3.h>
+          #define GL_VERTEX_ARRAY_BINDING_OES 0x85B5
+          #endif
+
+          namespace
+          {
+          GLuint s_prog = 0; GLint s_uColor = -1;
+          typedef void (*PFNBindVAO)(GLuint);
+          PFNBindVAO s_bindVAO = nullptr;
+          std::vector<float> s_v;
+
+          struct Glyph { char c; unsigned char rows[5]; };   // 3 bits per row, MSB = left
+          const Glyph kFont[] = {
+            { 'F', { 7, 4, 6, 4, 4 } }, { 'I', { 7, 2, 2, 2, 7 } }, { 'R', { 6, 5, 6, 5, 5 } }, { 'E', { 7, 4, 7, 4, 7 } },
+            { 'J', { 1, 1, 1, 5, 7 } }, { 'U', { 5, 5, 5, 5, 7 } }, { 'M', { 5, 7, 7, 5, 5 } }, { 'P', { 7, 5, 7, 4, 4 } },
+            { 'S', { 7, 4, 7, 1, 7 } }, { 'C', { 7, 4, 4, 4, 7 } }, { 'N', { 7, 5, 5, 5, 5 } }, { 'X', { 5, 5, 2, 5, 5 } },
+            { 'T', { 7, 2, 2, 2, 2 } },
+          };
+
+          bool Build()
+          {
+            const char* vs = "attribute vec2 aPos; void main() { gl_Position = vec4(aPos, 0.0, 1.0); }\n";
+            const char* fs = "precision mediump float; uniform vec4 uColor; void main() { gl_FragColor = uColor; }\n";
+            GLuint sh[2]; const char* src[2] = { vs, fs }; const GLenum ty[2] = { GL_VERTEX_SHADER, GL_FRAGMENT_SHADER };
+            for (int i = 0; i < 2; ++i)
+            {
+              sh[i] = glCreateShader(ty[i]); glShaderSource(sh[i], 1, &src[i], nullptr); glCompileShader(sh[i]);
+              GLint ok = 0; glGetShaderiv(sh[i], GL_COMPILE_STATUS, &ok); if (!ok) return false;
+            }
+            s_prog = glCreateProgram(); glAttachShader(s_prog, sh[0]); glAttachShader(s_prog, sh[1]);
+            glBindAttribLocation(s_prog, 0, "aPos"); glLinkProgram(s_prog);
+            glDeleteShader(sh[0]); glDeleteShader(sh[1]);
+            GLint ok = 0; glGetProgramiv(s_prog, GL_LINK_STATUS, &ok);
+            if (!ok) { glDeleteProgram(s_prog); s_prog = 0; return false; }
+            s_uColor = glGetUniformLocation(s_prog, "uColor");
+            return true;
+          }
+
+          // normalized screen rect (y down) -> two triangles in NDC
+          void Quad(float x0, float y0, float x1, float y1)
+          {
+            const float X0 = x0 * 2 - 1, X1 = x1 * 2 - 1, Y0 = 1 - y0 * 2, Y1 = 1 - y1 * 2;
+            const float q[12] = { X0, Y0, X1, Y0, X0, Y1, X1, Y0, X1, Y1, X0, Y1 };
+            s_v.insert(s_v.end(), q, q + 12);
+          }
+          void Flush(float r, float g, float b, float a)
+          {
+            if (s_v.empty()) return;
+            glUniform4f(s_uColor, r, g, b, a);
+            glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, s_v.data());   // client-side array: no VBO bound while drawing
+            glDrawArrays(GL_TRIANGLES, 0, (GLsizei)(s_v.size() / 2));
+            s_v.clear();
+          }
+          void Text(const char* t, float cx, float cy, float px, float py)   // px,py: size of one font pixel (normalized)
+          {
+            const int n = (int)strlen(t);
+            const float w = (n * 4 - 1) * px, h = 5 * py;
+            float x = cx - w / 2;
+            for (int i = 0; i < n; ++i, x += 4 * px)
+              for (const Glyph& g : kFont)
+                if (g.c == t[i])
+                  for (int r = 0; r < 5; ++r) for (int c = 0; c < 3; ++c)
+                    if (g.rows[r] & (4 >> c)) Quad(x + c * px, cy - h / 2 + r * py, x + (c + 1) * px, cy - h / 2 + (r + 1) * py);
+          }
+          } // namespace
+
+          extern "C" void GLES2Overlay_Draw(void* window)
+          {
+            if (!IOSTouch_Active()) return;
+            if (!s_prog && !Build()) return;
+            int W = 1, H = 1; SDL_GL_GetDrawableSize((SDL_Window*)window, &W, &H);
+            if (!s_bindVAO) s_bindVAO = (PFNBindVAO)SDL_GL_GetProcAddress("glBindVertexArrayOES");
+
+            GLint prog = 0, vbo = 0, vao = 0, vp[4]; GLint sf = 0, df = 0, fb = 0;
+            glGetIntegerv(GL_CURRENT_PROGRAM, &prog); glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &vbo);
+            if (s_bindVAO) glGetIntegerv(GL_VERTEX_ARRAY_BINDING_OES, &vao);
+            glGetIntegerv(GL_VIEWPORT, vp); glGetIntegerv(GL_BLEND_SRC_RGB, &sf); glGetIntegerv(GL_BLEND_DST_RGB, &df);
+            glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fb);
+            const GLboolean dt = glIsEnabled(GL_DEPTH_TEST), cf = glIsEnabled(GL_CULL_FACE), bl = glIsEnabled(GL_BLEND), st = glIsEnabled(GL_STENCIL_TEST), sci = glIsEnabled(GL_SCISSOR_TEST);
+            GLboolean cm[4]; glGetBooleanv(GL_COLOR_WRITEMASK, cm);
+
+            if (GLES2Present_WindowFbo() && (GLuint)fb != GLES2Present_WindowFbo()) glBindFramebuffer(GL_FRAMEBUFFER, GLES2Present_WindowFbo());
+            glViewport(0, 0, W, H);
+            glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE); glDisable(GL_STENCIL_TEST); glDisable(GL_SCISSOR_TEST);
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
+            glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            if (s_bindVAO) s_bindVAO(0);
+            glBindBuffer(GL_ARRAY_BUFFER, 0);
+            glUseProgram(s_prog);
+            glEnableVertexAttribArray(0);
+
+            const float py = 0.012f, px = py * (float)H / (float)W;   // one font pixel ~ 1.2% of the screen height
+            float o[4];
+            const bool stick = IOSTouch_Stick(o) != 0;
+            // movement stick: a fixed ring hint on the left until a finger is down, then base + knob
+            const float bx = stick ? o[0] : 0.14f, by = stick ? o[1] : 0.72f, rx = 0.07f * (float)H / (float)W, ry = 0.07f;
+            Quad(bx - rx, by - ry, bx + rx, by - ry + 0.008f); Quad(bx - rx, by + ry - 0.008f, bx + rx, by + ry);
+            Quad(bx - rx, by - ry, bx - rx + 0.008f * (float)H / (float)W, by + ry); Quad(bx + rx - 0.008f * (float)H / (float)W, by - ry, bx + rx, by + ry);
+            Flush(1, 1, 1, stick ? 0.45f : 0.22f);
+            if (stick) { const float kx = 0.025f * (float)H / (float)W, ky = 0.025f; Quad(o[2] - kx, o[3] - ky, o[2] + kx, o[3] + ky); Flush(1, 1, 1, 0.55f); }
+
+            for (int i = 0; i < IOSTouch_ZoneCount(); ++i)
+            {
+              float r[5]; const char* label = IOSTouch_Zone(i, r);
+              const float m = 0.008f, mx = m * (float)H / (float)W;   // inset so neighbouring buttons do not touch
+              Quad(r[0] + mx, r[1] + m, r[2] - mx, r[3] - m);
+              Flush(0.15f, 0.15f, 0.15f, r[4] > 0 ? 0.55f : 0.28f);
+              Text(label, (r[0] + r[2]) / 2, (r[1] + r[3]) / 2, px, py);
+              Flush(1, 1, 1, r[4] > 0 ? 0.95f : 0.6f);
+            }
+
+            glDisableVertexAttribArray(0);
+            glBindBuffer(GL_ARRAY_BUFFER, (GLuint)vbo);
+            if (s_bindVAO) s_bindVAO((GLuint)vao);
+            glUseProgram((GLuint)prog);
+            glBlendFunc((GLenum)sf, (GLenum)df);
+            if (!bl) glDisable(GL_BLEND);
+            glViewport(vp[0], vp[1], vp[2], vp[3]);
+            if (dt) glEnable(GL_DEPTH_TEST);
+            if (cf) glEnable(GL_CULL_FACE);
+            if (st) glEnable(GL_STENCIL_TEST);
+            if (sci) glEnable(GL_SCISSOR_TEST);
+            glColorMask(cm[0], cm[1], cm[2], cm[3]);
+            if ((GLuint)fb != GLES2Present_WindowFbo() && GLES2Present_WindowFbo()) glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)fb);
+          }
+          EOF_FILE_6
+          cat > ios-legacy/port/GLES2Overlay.h <<'EOF_FILE_7'
+          #pragma once
+          // On-screen touch buttons (drawn over the finished frame, right before the swap). Only visible during gameplay.
+          #ifdef __cplusplus
+          extern "C" {
+          #endif
+          void GLES2Overlay_Draw(void* sdlWindow);
+          #ifdef __cplusplus
+          }
+          #endif
+          EOF_FILE_7
+          cat > ios-legacy/port/GLES2Present.cpp <<'EOF_FILE_8'
+          // GLES2Present.cpp - see GLES2Present.h
+          #include "GLES2Present.h"
+          #include <SDL.h>
+          #include <SDL_syswm.h>
+          #include <stdio.h>
+          #if defined(__APPLE__)
+          #include <OpenGLES/ES2/gl.h>
+          #include <OpenGLES/ES2/glext.h>
+          #else   // host syntax check only
+          #include <GLES3/gl3.h>
+          #define GL_DEPTH24_STENCIL8_OES 0x88F0
+          #define GL_VERTEX_ARRAY_BINDING_OES 0x85B5
+          #endif
+
+          namespace
+          {
+          GLuint s_fbo = 0, s_tex = 0, s_depth = 0, s_prog = 0, s_vbo = 0;
+          GLuint s_winFbo = 0;
+          GLint s_aPos = 0, s_uTex = -1;
+          int s_w = 0, s_h = 0;
+
+          typedef void (*PFNBindVAO)(GLuint);
+          PFNBindVAO s_bindVAO = nullptr;
+
+          GLuint Sh(GLenum type, const char* src)
+          {
+            GLuint s = glCreateShader(type);
+            glShaderSource(s, 1, &src, nullptr); glCompileShader(s);
+            GLint ok = 0; glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+            if (!ok) { char log[512]; glGetShaderInfoLog(s, sizeof(log), nullptr, log); fprintf(stderr, "GLES2Present: shader: %s\n", log); glDeleteShader(s); return 0; }
+            return s;
+          }
+          bool BuildProgram()
+          {
+            const char* vs = "attribute vec2 aPos; varying vec2 vUV; void main() { vUV = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }\n";
+            const char* fs = "precision mediump float; varying vec2 vUV; uniform sampler2D uTex; void main() { gl_FragColor = vec4(texture2D(uTex, vUV).rgb, 1.0); }\n";
+            GLuint v = Sh(GL_VERTEX_SHADER, vs), f = v ? Sh(GL_FRAGMENT_SHADER, fs) : 0;
+            if (!v || !f) return false;
+            s_prog = glCreateProgram();
+            glAttachShader(s_prog, v); glAttachShader(s_prog, f);
+            glBindAttribLocation(s_prog, 0, "aPos");
+            glLinkProgram(s_prog);
+            glDeleteShader(v); glDeleteShader(f);
+            GLint ok = 0; glGetProgramiv(s_prog, GL_LINK_STATUS, &ok);
+            if (!ok) { glDeleteProgram(s_prog); s_prog = 0; return false; }
+            s_aPos = 0; s_uTex = glGetUniformLocation(s_prog, "uTex");
+            const float quad[8] = { -1, -1, 1, -1, -1, 1, 1, 1 };
+            glGenBuffers(1, &s_vbo); glBindBuffer(GL_ARRAY_BUFFER, s_vbo);
+            glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
+            return true;
+          }
+          } // namespace
+
+          extern "C" unsigned GLES2Present_WindowFbo(void) { return s_winFbo; }
+
+          extern "C" unsigned GLES2Present_Create(void* window, int w, int h)
+          {
+            // the window's framebuffer object
+            GLint cur = 0; glGetIntegerv(GL_FRAMEBUFFER_BINDING, &cur);
+            s_winFbo = (GLuint)cur;
+          #if defined(__APPLE__)
+            SDL_SysWMinfo wm; SDL_VERSION(&wm.version);
+            if (window && SDL_GetWindowWMInfo((SDL_Window*)window, &wm) && wm.subsystem == SDL_SYSWM_UIKIT) s_winFbo = wm.info.uikit.framebuffer;
+          #else
+            (void)window;
+          #endif
+            s_bindVAO = (PFNBindVAO)SDL_GL_GetProcAddress("glBindVertexArrayOES");
+
+            s_w = w; s_h = h;
+            glGenTextures(1, &s_tex);
+            glBindTexture(GL_TEXTURE_2D, s_tex);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glBindTexture(GL_TEXTURE_2D, 0);
+            glGenRenderbuffers(1, &s_depth);
+            glBindRenderbuffer(GL_RENDERBUFFER, s_depth);
+            glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8_OES, w, h);   // GL_OES_packed_depth_stencil
+            glBindRenderbuffer(GL_RENDERBUFFER, 0);
+            glGenFramebuffers(1, &s_fbo);
+            glBindFramebuffer(GL_FRAMEBUFFER, s_fbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s_tex, 0);
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, s_depth);
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, s_depth);
+            const GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+            glBindFramebuffer(GL_FRAMEBUFFER, s_winFbo);
+            if (st != GL_FRAMEBUFFER_COMPLETE || !BuildProgram())
+            {
+              fprintf(stderr, "GLES2Present: scene FBO %dx%d unavailable (status 0x%x)\n", w, h, (unsigned)st);
+              return 0;
+            }
+            return s_fbo;
+          }
+
+          extern "C" void GLES2Present_Draw(int x0, int y0, int x1, int y1, int linear)
+          {
+            if (!s_fbo || !s_prog) return;
+            // state the renderer's cache may believe in: restore what we touch
+            GLint prog = 0, vbo = 0, vao = 0, tex = 0, act = 0, vp[4], sc[4];
+            glGetIntegerv(GL_CURRENT_PROGRAM, &prog); glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &vbo);
+            if (s_bindVAO) glGetIntegerv(GL_VERTEX_ARRAY_BINDING_OES, &vao);
+            glGetIntegerv(GL_ACTIVE_TEXTURE, &act); glActiveTexture(GL_TEXTURE0);
+            glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex);
+            glGetIntegerv(GL_VIEWPORT, vp); glGetIntegerv(GL_SCISSOR_BOX, sc);
+            const GLboolean dt = glIsEnabled(GL_DEPTH_TEST), cf = glIsEnabled(GL_CULL_FACE), bl = glIsEnabled(GL_BLEND), st = glIsEnabled(GL_STENCIL_TEST), sci = glIsEnabled(GL_SCISSOR_TEST);
+            GLboolean cm[4]; glGetBooleanv(GL_COLOR_WRITEMASK, cm);
+
+            glBindFramebuffer(GL_FRAMEBUFFER, s_winFbo);
+            glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE); glDisable(GL_BLEND); glDisable(GL_STENCIL_TEST); glDisable(GL_SCISSOR_TEST);
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            if (x0 > 0 || y0 > 0) { glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT); }   // letterbox bars
+            glViewport(x0, y0, x1 - x0, y1 - y0);
+            if (s_bindVAO) s_bindVAO(0);
+            glUseProgram(s_prog);
+            glBindBuffer(GL_ARRAY_BUFFER, s_vbo);
+            glEnableVertexAttribArray(0);
+            glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+            glBindTexture(GL_TEXTURE_2D, s_tex);
+            const GLint f = linear ? GL_LINEAR : GL_NEAREST;
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, f); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, f);
+            glUniform1i(s_uTex, 0);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            glDisableVertexAttribArray(0);
+
+            glBindTexture(GL_TEXTURE_2D, (GLuint)tex); glActiveTexture((GLenum)act);
+            glBindBuffer(GL_ARRAY_BUFFER, (GLuint)vbo);
+            if (s_bindVAO) s_bindVAO((GLuint)vao);
+            glUseProgram((GLuint)prog);
+            glViewport(vp[0], vp[1], vp[2], vp[3]); glScissor(sc[0], sc[1], sc[2], sc[3]);
+            if (dt) glEnable(GL_DEPTH_TEST);
+            if (cf) glEnable(GL_CULL_FACE);
+            if (bl) glEnable(GL_BLEND);
+            if (st) glEnable(GL_STENCIL_TEST);
+            if (sci) glEnable(GL_SCISSOR_TEST);
+            glColorMask(cm[0], cm[1], cm[2], cm[3]);
+          }
+          EOF_FILE_8
+          cat > ios-legacy/port/GLES2Present.h <<'EOF_FILE_9'
+          #pragma once
+          // ES 2.0 replacement for the renderer's offscreen scene target + glBlitFramebuffer scaling (ES 3.0 only).
+          // The game renders into a texture-backed FBO at r_Width x r_Height; Draw() scales it to the window with a textured quad.
+          // On iOS the window's framebuffer is NOT object 0 (SDL creates one per view); Create() asks SDL for it.
+          #ifdef __cplusplus
+          extern "C" {
+          #endif
+          // Returns the FBO name to render into, or 0 on failure. `window` is the SDL_Window*.
+          unsigned GLES2Present_Create(void* window, int w, int h);
+          // Scale the scene FBO into rectangle (x0,y0)-(x1,y1) of the window framebuffer (bottom-left origin) and leave the window framebuffer bound.
+          void GLES2Present_Draw(int x0, int y0, int x1, int y1, int linear);
+          // Framebuffer to bind for "the window" (replaces glBindFramebuffer(.., 0) on iOS).
+          unsigned GLES2Present_WindowFbo(void);
+          #ifdef __cplusplus
+          }
+          #endif
+          EOF_FILE_9
+          cat > ios-legacy/port/GLES2Shim.cpp <<'EOF_FILE_10'
+          // GLES2Shim.cpp - see GLES2Shim.h
+          #include "GLES2Shim.h"
+          #include <string.h>
+          #include <ctype.h>
+          #include <stdlib.h>
+          #include <vector>
+
+          extern "C" void* SDL_GL_GetProcAddress(const char* proc);   // SDL2 (declared here to keep this file free of SDL/GL headers)
+
+          // ------------------------------------------------------------------------------------------------ entry points
+          namespace
+          {
+          typedef unsigned int GLenum_; typedef unsigned int GLuint_; typedef int GLsizei_;
+          typedef void (*PFNDrawElements)(GLenum_, GLsizei_, GLenum_, const void*);
+          PFNDrawElements s_drawElements = nullptr;
+          // ES 2.0 has no glDrawRangeElements; the range is only a driver hint.
+          void DrawRangeElementsFallback(GLenum_ mode, GLuint_, GLuint_, GLsizei_ count, GLenum_ type, const void* indices)
+          {
+            s_drawElements(mode, count, type, indices);
+          }
+          struct Alias { const char* name; const char* alt; };
+          const Alias kAlias[] = {
+            { "glGenVertexArrays",    "glGenVertexArraysOES" },     // GL_OES_vertex_array_object (all iOS ES2 GPUs)
+            { "glBindVertexArray",    "glBindVertexArrayOES" },
+            { "glDeleteVertexArrays", "glDeleteVertexArraysOES" },
+            { "glUnmapBuffer",        "glUnmapBufferOES" },         // GL_OES_mapbuffer
+            { "glProgramBinary",      "glProgramBinaryOES" },       // GL_OES_get_program_binary (not on SGX; stays NULL there)
+            { "glGetProgramBinary",   "glGetProgramBinaryOES" },
+          };
+          const char* const kOptional[] = {
+            "glMapBufferRange", "glUnmapBuffer", "glFenceSync", "glClientWaitSync", "glDeleteSync",
+            "glProgramBinary", "glGetProgramBinary", "glProgramParameteri",
+          };
+          float s_rectW = 640.0f, s_rectH = 480.0f;
+          } // namespace
+
+          extern "C" void* GLES2Shim_GetProc(const char* name)
+          {
+            if (void* p = SDL_GL_GetProcAddress(name)) return p;
+            for (const Alias& a : kAlias)
+              if (!strcmp(a.name, name)) return SDL_GL_GetProcAddress(a.alt);
+            if (!strcmp(name, "glDrawRangeElements"))
+            {
+              if (!s_drawElements) s_drawElements = (PFNDrawElements)SDL_GL_GetProcAddress("glDrawElements");
+              return s_drawElements ? (void*)&DrawRangeElementsFallback : nullptr;
+            }
+            return nullptr;
+          }
+
+          extern "C" int GLES2Shim_IsOptional(const char* name)
+          {
+            for (const char* o : kOptional) if (!strcmp(o, name)) return 1;
+            return 0;
+          }
+
+          extern "C" void GLES2Shim_SetRectSize(int w, int h) { if (w > 0 && h > 0) { s_rectW = (float)w; s_rectH = (float)h; } }
+          extern "C" void GLES2Shim_GetRectSize(float* w, float* h) { if (w) *w = s_rectW; if (h) *h = s_rectH; }
+
+          // ------------------------------------------------------------------------------------------------ shader rewrite
+          namespace
+          {
+          enum TokKind { T_SPACE, T_WORD, T_NUM, T_PUNCT, T_DIRECTIVE };
+          struct Tok { TokKind k; std::string s; };
+
+          bool IsWordStart(char c) { return isalpha((unsigned char)c) || c == '_'; }
+          bool IsWordChar(char c) { return isalnum((unsigned char)c) || c == '_'; }
+
+          void Tokenize(const std::string& src, std::vector<Tok>& t)
+          {
+            size_t i = 0, n = src.size();
+            bool lineStart = true;
+            while (i < n)
+            {
+              const char c = src[i];
+              if (c == '\n') { t.push_back({ T_SPACE, "\n" }); ++i; lineStart = true; continue; }
+              if (c == ' ' || c == '\t' || c == '\r') { size_t j = i; while (j < n && (src[j] == ' ' || src[j] == '\t' || src[j] == '\r')) ++j; t.push_back({ T_SPACE, src.substr(i, j - i) }); i = j; continue; }
+              if (c == '/' && i + 1 < n && src[i + 1] == '/') { size_t j = src.find('\n', i); if (j == std::string::npos) j = n; t.push_back({ T_SPACE, src.substr(i, j - i) }); i = j; continue; }
+              if (c == '/' && i + 1 < n && src[i + 1] == '*') { size_t j = src.find("*/", i + 2); j = j == std::string::npos ? n : j + 2; t.push_back({ T_SPACE, src.substr(i, j - i) }); i = j; lineStart = false; continue; }
+              if (c == '#' && lineStart)
+              {
+                size_t j = i;
+                while (j < n && src[j] != '\n') { if (src[j] == '\\' && j + 1 < n) ++j; ++j; }   // directive with line continuations
+                t.push_back({ T_DIRECTIVE, src.substr(i, j - i) }); i = j; continue;
+              }
+              lineStart = false;
+              if (IsWordStart(c)) { size_t j = i; while (j < n && IsWordChar(src[j])) ++j; t.push_back({ T_WORD, src.substr(i, j - i) }); i = j; continue; }
+              if (isdigit((unsigned char)c) || (c == '.' && i + 1 < n && isdigit((unsigned char)src[i + 1])))
+              {
+                size_t j = i;
+                while (j < n && (isalnum((unsigned char)src[j]) || src[j] == '.' || ((src[j] == '+' || src[j] == '-') && (src[j - 1] == 'e' || src[j - 1] == 'E') && !(src[i] == '0' && j > i + 1 && (src[i + 1] == 'x' || src[i + 1] == 'X'))))) ++j;
+                t.push_back({ T_NUM, src.substr(i, j - i) }); i = j; continue;
+              }
+              t.push_back({ T_PUNCT, std::string(1, c) }); ++i;
+            }
+          }
+
+          // index of the next non-space token at or after i (or t.size())
+          size_t Next(const std::vector<Tok>& t, size_t i) { while (i < t.size() && t[i].k == T_SPACE) ++i; return i; }
+          // index of the previous non-space token before i (or npos)
+          size_t Prev(const std::vector<Tok>& t, size_t i) { while (i > 0) { --i; if (t[i].k != T_SPACE) return i; } return (size_t)-1; }
+          bool IsPrecision(const std::string& s) { return s == "lowp" || s == "mediump" || s == "highp"; }
+          } // namespace
+
+          bool GLES2Shim_DowngradeShader(const std::string& src, bool vertex, std::string& out, std::string* err)
+          {
+            std::vector<Tok> t;
+            Tokenize(src, t);
+
+            struct SamplerDecl { size_t at; std::string name; bool cube; };
+            std::vector<SamplerDecl> samplers;
+            for (size_t i = 0; i < t.size(); ++i)
+              if (t[i].k == T_WORD && (t[i].s == "sampler2D" || t[i].s == "samplerCube"))
+              {
+                const size_t n = Next(t, i + 1);
+                if (n < t.size() && t[n].k == T_WORD) samplers.push_back({ i, t[n].s, t[i].s == "samplerCube" });
+              }
+            auto isCube = [&](size_t at, const std::string& name) {
+              bool cube = false;   // nearest declaration before the call (a helper's parameter shadows a global of the same name)
+              for (const SamplerDecl& d : samplers) { if (d.at > at) break; if (d.name == name) cube = d.cube; }
+              return cube;
+            };
+
+            int brace = 0, paren = 0;
+            bool usesRect = false, usesLod = false, hasFloatPrecision = false;
+            std::string fragOut;
+            std::vector<bool> drop(t.size(), false);
+
+            for (size_t i = 0; i < t.size(); ++i)
+            {
+              Tok& k = t[i];
+              if (k.k == T_PUNCT)
+              {
+                if (k.s == "{") ++brace; else if (k.s == "}") --brace;
+                else if (k.s == "(") ++paren; else if (k.s == ")") --paren;
+                continue;
+              }
+              if (k.k == T_DIRECTIVE)
+              {
+                if (k.s.compare(0, 8, "#version") == 0) drop[i] = true;
+                continue;
+              }
+              if (k.k != T_WORD) continue;
+
+              if (k.s == "precision")
+              {
+                const size_t a = Next(t, i + 1), b = a < t.size() ? Next(t, a + 1) : t.size(), c = b < t.size() ? Next(t, b + 1) : t.size();
+                if (c < t.size() && t[c].s == "float" && IsPrecision(t[b].s)) hasFloatPrecision = true;
+                (void)a;
+              }
+
+              // ---- global interface qualifiers
+              if ((k.s == "in" || k.s == "out") && brace == 0 && paren == 0)
+              {
+                const size_t p = Prev(t, i);
+                const bool stmtStart = p == (size_t)-1 || t[p].s == ";" || t[p].s == "}" || t[p].k == T_DIRECTIVE;
+                if (!stmtStart) continue;
+                size_t a = Next(t, i + 1);
+                if (a < t.size() && t[a].k == T_WORD && IsPrecision(t[a].s)) a = Next(t, a + 1);   // optional precision
+                if (a >= t.size() || t[a].k != T_WORD) continue;
+                const std::string type = t[a].s;
+                if (type.compare(0, 3, "int") == 0 || type.compare(0, 4, "uint") == 0 || type.compare(0, 4, "ivec") == 0 || type.compare(0, 4, "uvec") == 0)
+                {
+                  if (err) *err = "integer " + std::string(k.s == "in" ? "input" : "output") + " not available in GLSL ES 1.00: " + type;
+                  return false;
+                }
+                if (vertex) { k.s = k.s == "in" ? "attribute" : "varying"; continue; }
+                if (k.s == "in") { k.s = "varying"; continue; }
+                // fragment "out <type> NAME;": the only output becomes gl_FragColor
+                const size_t nm = Next(t, a + 1), semi = nm < t.size() ? Next(t, nm + 1) : t.size();
+                if (nm >= t.size() || semi >= t.size() || t[nm].k != T_WORD || t[semi].s != ";")
+                {
+                  if (err) *err = "unsupported fragment output declaration";
+                  return false;
+                }
+                if (!fragOut.empty() && fragOut != t[nm].s)
+                {
+                  if (err) *err = "several fragment outputs (" + fragOut + ", " + t[nm].s + ") need ES 3.0 / EXT_draw_buffers";
+                  return false;
+                }
+                if (type != "vec4") { if (err) *err = "fragment output is not a vec4"; return false; }
+                fragOut = t[nm].s;
+                for (size_t j = i; j <= semi; ++j) drop[j] = true;
+                i = semi;
+                continue;
+              }
+
+              // ---- built-in function renames
+              const size_t open = Next(t, i + 1);
+              const bool call = open < t.size() && t[open].s == "(";
+              if (!call) continue;
+              if (k.s == "texture" || k.s == "textureProj" || k.s == "textureLod")
+              {
+                const size_t a = Next(t, open + 1);
+                const bool cube = a < t.size() && t[a].k == T_WORD && isCube(i, t[a].s);
+                if (k.s == "texture") k.s = cube ? "textureCube" : "texture2D";
+                else if (k.s == "textureProj") k.s = cube ? "textureCube" : "texture2DProj";
+                else
+                {
+                  k.s = std::string(cube ? "textureCubeLod" : "texture2DLod") + (vertex ? "" : "EXT");
+                  if (!vertex) usesLod = true;
+                }
+              }
+              else if (k.s == "textureSize")
+              {
+                // textureSize ( name , 0 )  ->  uRectSize
+                size_t j = open, depth = 0;
+                for (; j < t.size(); ++j) { if (t[j].s == "(") ++depth; else if (t[j].s == ")" && --depth == 0) break; }
+                if (j >= t.size()) { if (err) *err = "unbalanced textureSize()"; return false; }
+                k.s = "uRectSize";
+                for (size_t q = i + 1; q <= j; ++q) drop[q] = true;
+                usesRect = true;
+                i = j;
+              }
+            }
+
+            // header: extensions first (they must precede any non-preprocessor token), then ES 1.00 additions
+            std::string head;
+            if (usesLod) head += "#extension GL_EXT_shader_texture_lod : enable\n";
+            if (!vertex && !hasFloatPrecision) head += "precision mediump float;\n";
+            if (usesRect) head += "uniform highp vec2 uRectSize;\n";
+
+            std::string body;
+            body.reserve(src.size() + 64);
+            for (size_t i = 0; i < t.size(); ++i)
+            {
+              if (drop[i]) continue;
+              if (!vertex && t[i].k == T_WORD && !fragOut.empty() && t[i].s == fragOut) body += "gl_FragColor";
+              else body += t[i].s;
+            }
+            out = head + body;
+            return true;
+          }
+          EOF_FILE_10
+          cat > ios-legacy/port/GLES2Shim.h <<'EOF_FILE_11'
+          // GLES2Shim.h - OpenGL ES 2.0 compatibility layer for the RECry GLES3 renderer (iOS 7 armv7: A5/A6 GPUs are ES 2.0 only).
+          //
+          // The renderer (RenderDll/XRenderGLES3) is written for ES 3.0 but uses only a small part of it:
+          //   * shaders: "#version 300 es" with in/out, texture()/textureProj(), textureSize()   -> DowngradeShader()
+          //   * VAOs / program binaries / map-buffer / fences / DrawRangeElements via entry points -> GetProc()
+          // Everything else (VBO ring in "upload" mode, DXT -> 16-bit CPU decode, scene FBO as RGBA8 + DEPTH24_STENCIL8
+          // renderbuffers via OES_rgb8_rgba8 / OES_packed_depth_stencil) already works on an ES 2.0 context.
+          #pragma once
+          #include <string>
+
+          #ifdef __cplusplus
+          extern "C" {
+          #endif
+          // Entry point lookup with ES2 fallbacks (glGenVertexArrays -> glGenVertexArraysOES, glDrawRangeElements -> glDrawElements ...).
+          // Returns NULL when there is no equivalent.
+          void* GLES2Shim_GetProc(const char* name);
+          // Entry points the renderer can live without on ES 2.0 (program binary cache, map/fence ring, queries ...).
+          int GLES2Shim_IsOptional(const char* name);
+          // Size in pixels of the render target; the translated texRECT() helpers divide by it (ES 2.0 has no textureSize()).
+          void GLES2Shim_SetRectSize(int w, int h);
+          void GLES2Shim_GetRectSize(float* w, float* h);
+          #ifdef __cplusplus
+          }
+          #endif
+
+          // Rewrite the renderer's "#version 300 es" GLSL into GLSL ES 1.00. Pure text transform (no GL calls).
+          //  - drops the #version 300 es line (ES 1.00 shaders have no #version, or "#version 100")
+          //  - global in/out -> attribute/varying (vertex) or varying (fragment); function parameter qualifiers untouched
+          //  - the single fragment output "out vec4 X;" becomes gl_FragColor
+          //  - texture()/textureProj()/textureLod() -> texture2D*/textureCube*, chosen from the sampler's declared type
+          //  - textureSize(s, 0) -> uRectSize (a vec2 uniform the caller sets with GLES2Shim_GetRectSize)
+          // Returns false (and sets err) for constructs ES 1.00 cannot express (several fragment outputs, integer vertex
+          // inputs); the caller then reports a failed shader exactly like a compile error.
+          bool GLES2Shim_DowngradeShader(const std::string& src, bool vertex, std::string& out, std::string* err = nullptr);
+          EOF_FILE_11
+          cat > ios-legacy/port/IOSMain.cpp <<'EOF_FILE_12'
+          // IOSMain.cpp - Far Cry (RECry engine) entry point for iOS 7+ armv7. Replaces port/main/MainLinux.cpp.
+          //
+          // SDL2main supplies the real main() -> UIApplicationMain; SDL calls our SDL_main on the app thread.
+          //
+          // Game data is NOT part of the app. Copy the folders of your own Far Cry install
+          //   FCData/  Levels/  Shaders/  Languages/  game.cfg
+          // into the app's Documents/FarCry/ (iTunes File Sharing, Filza, SSH ...). The iOS file system is case-insensitive,
+          // so the Windows names work as they are.
+          #include "platform.h"
+          #include <ISystem.h>
+          #include <IGame.h>
+          #include <ILog.h>
+          #include <IConsole.h>
+          #include <IInput.h>
+          #include <SDL.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <unistd.h>
+          #include <limits.h>
+          #include <sys/stat.h>
+          #include <string>
+          #include "ios_paths.h"
+          #include "IOSTouch.h"
+
+          extern "C" ISystem* CreateSystemInterface(SSystemInitParams& initParams);
+          extern "C" void PortReleaseUnusedHeap();
+
+          namespace
+          {
+          bool Exists(const std::string& p) { struct stat st; return stat(p.c_str(), &st) == 0; }
+
+          std::string ReadAll(const std::string& p)
+          {
+            std::string s; if (FILE* f = fopen(p.c_str(), "rb")) { char b[4096]; size_t n; while ((n = fread(b, 1, sizeof(b), f)) > 0) s.append(b, n); fclose(f); }
+            return s;
+          }
+
+          // A line "key = value" of a Lua-style System.Cfg starts with one of the keys we own.
+          bool OwnedKey(const std::string& line)
+          {
+            static const char* const keys[] = { "r_Width", "r_Height", "r_Fullscreen", "g_maxfps", "r_DisplayInfo", "r_WaterReflections", "-- Far Cry port" };
+            size_t i = line.find_first_not_of(" \t");
+            if (i == std::string::npos) return false;
+            for (const char* k : keys) if (!line.compare(i, strlen(k), k)) return true;
+            return false;
+          }
+
+          // Render resolution: the screen up to 480 lines (same rule as RECry's run.sh "auto"); the picture is scaled to the
+          // screen by the renderer. Far Cry 1 does not support anything below 640x480 in its menus, so keep that as the floor
+          // for the menu size; override with FARCRY_RES=WxH.
+          void PickResolution(int& rw, int& rh)
+          {
+            int sw = 480, sh = 320;
+            if (SDL_InitSubSystem(SDL_INIT_VIDEO) == 0)
+            {
+              SDL_DisplayMode dm;
+              if (SDL_GetDesktopDisplayMode(0, &dm) == 0) { sw = dm.w; sh = dm.h; }
+            }
+            if (sw < sh) { int t = sw; sw = sh; sh = t; }
+            rh = sh <= 480 ? sh : 480;
+            rw = (rh * sw / sh + 1) & ~1;
+            if (const char* r = getenv("FARCRY_RES")) { int w, h; if (sscanf(r, "%dx%d", &w, &h) == 2 && w > 0 && h > 0) { rw = w; rh = h; } }
+          }
+
+          // System.Cfg: RECry's handheld preset (bundled in the .app) + the values only this launcher knows.
+          void WriteConfig(const std::string& bundle, const std::string& game, int rw, int rh)
+          {
+            std::string preset = ReadAll(bundle + "/handheld.cfg");
+            if (preset.empty()) fprintf(stderr, "FarCry: handheld.cfg missing in the app bundle, using engine defaults\n");
+            const char* names[] = { "System.Cfg", "system.cfg" };
+            for (const char* name : names)
+            {
+              const std::string path = game + "/" + name;
+              std::string base = ReadAll(path);
+              if (base.empty()) base = preset;
+              std::string out, line;
+              for (size_t i = 0; i <= base.size(); ++i)
+              {
+                if (i == base.size() || base[i] == '\n')
+                {
+                  if (!OwnedKey(line)) { out += line; out += '\n'; }
+                  line.clear();
+                }
+                else if (base[i] != '\r') line += base[i];
+              }
+              char b[256];
+              snprintf(b, sizeof(b), "-- Far Cry port settings (iOS)\nr_Width = \"%d\"\nr_Height = \"%d\"\nr_Fullscreen = \"1\"\ng_maxfps = \"%d\"\n", rw, rh, 30);
+              out += b;
+              if (FILE* f = fopen(path.c_str(), "wb")) { fwrite(out.data(), 1, out.size(), f); fclose(f); }
+            }
+          }
+          } // namespace
+
+          extern "C" int SDL_main(int argc, char** argv)
+          {
+            char docs[PATH_MAX], bundle[PATH_MAX];
+            IOS_DocumentsDir(docs, sizeof(docs));
+            IOS_BundleDir(bundle, sizeof(bundle));
+            const std::string game = std::string(docs) + "/FarCry";
+            mkdir(game.c_str(), 0755);
+
+            // The renderer is an ES 2.0 backend here (A5/A6 have no ES 3.0): see GLES2Shim.h.
+            setenv("FARCRY_GLES3_TEXCONV", "0", 0);     // no ETC2 on PowerVR SGX: DXT is decoded to 16-bit on the CPU
+            setenv("FARCRY_SCALE", "fit", 0);
+            setenv("HANDHELD_PHYSICS", "1", 0);
+            setenv("HANDHELD_EFFECTS", "1", 0);
+            setenv("HANDHELD_VIEW", "1", 0);
+            setenv("MODULE_PATH", bundle, 1);
+            setenv("HOME", docs, 0);
+            SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+            SDL_SetHint(SDL_HINT_IDLE_TIMER_DISABLED, "1");
+            SDL_SetHint(SDL_HINT_ACCELEROMETER_AS_JOYSTICK, "0");
+
+            const char* required[] = { "FCData", "Levels", "Shaders", "Languages" };
+            for (const char* r : required)
+              if (!Exists(game + "/" + r))
+              {
+                std::string msg = "Game files not found.\n\nCopy FCData, Levels, Shaders, Languages and game.cfg from your own Far Cry installation into the app's Documents/FarCry folder (missing: ";
+                msg += r; msg += ").";
+                SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Far Cry", msg.c_str(), nullptr);
+                return 3;
+              }
+            if (chdir(game.c_str()) != 0) { fprintf(stderr, "FarCry: cannot chdir to %s\n", game.c_str()); return 3; }
+
+            int rw, rh;
+            PickResolution(rw, rh);
+            WriteConfig(bundle, game, rw, rh);
+            fprintf(stderr, "FarCry iOS: %u MB RAM, render %dx%d, data %s\n", IOS_PhysicalMemoryMB(), rw, rh, game.c_str());
+
+            IOSTouch_Install();
+
+            char cmd[2048]; cmd[0] = 0;
+            for (int i = 1; i < argc; ++i) { if (i > 1) strncat(cmd, " ", sizeof(cmd) - strlen(cmd) - 1); strncat(cmd, argv[i], sizeof(cmd) - strlen(cmd) - 1); }
+
+            SSystemInitParams sip;
+            sip.sLogFileName = "log.txt";
+            strncpy(sip.szSystemCmdLine, cmd, sizeof(sip.szSystemCmdLine) - 1);
+            sip.bDedicatedServer = false;
+
+            ISystem* sys = CreateSystemInterface(sip);
+            if (!sys) { SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Far Cry", "CreateSystemInterface failed (see Documents/FarCry/log.txt)", nullptr); return 1; }
+            sys->GetILog()->EnableVerbosity(true);
+
+            SGameInitParams gip;
+            gip.sGameDLL = "crygame.so";
+            strncpy(gip.szGameCmdLine, cmd, sizeof(gip.szGameCmdLine) - 1);
+            if (!sys->CreateGame(gip)) { SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Far Cry", "CreateGame failed (see Documents/FarCry/log.txt)", nullptr); sys->Release(); return 2; }
+
+            sys->GetIInput()->ClearKeyState();
+            if (const char* map = getenv("FARCRY_MAP")) if (*map) { char c[256]; snprintf(c, sizeof(c), "map %s", map); sys->GetIConsole()->ExecuteString(c); }
+            PortReleaseUnusedHeap();
+            bool relaunch = false;
+            sys->GetIGame()->Run(relaunch);
+            sys->Release();
+            return 0;
+          }
+          EOF_FILE_12
+          cat > ios-legacy/port/IOSTouch.cpp <<'EOF_FILE_13'
+          // IOSTouch.cpp - see IOSTouch.h
+          //
+          // Layout (landscape, fractions of the screen; invisible - there is no overlay yet):
+          //   left  35%                    movement stick: first touch is the centre, drag -> W A S D
+          //   right of 45%                 look: drag -> relative mouse motion
+          //   bottom-right  x>0.82 y>0.62  FIRE (left mouse button, held)
+          //   x 0.68-0.82   y>0.74         JUMP (Space)
+          //   x>0.88  y 0.30-0.55          RELOAD (R)
+          //   x 0.40-0.55 y>0.84           USE (F)
+          //   x>0.90  y 0.58-0.70          CROUCH (C)
+          //   x 0.40-0.60 y<0.12           NEXT WEAPON (mouse wheel)
+          //   x>0.90  y<0.12               ESC (menu / pause)
+          // Keys are the stock Far Cry 1 bindings. While the engine is not in relative-mouse mode (menus, loading screens,
+          // cutscene skip) the touch screen acts as the plain SDL touch->mouse pointer and none of this applies.
+          #include "IOSTouch.h"
+          #include <SDL.h>
+          #include <math.h>
+
+          namespace
+          {
+          struct Zone { float x0, y0, x1, y1; SDL_Scancode key; int mouseButton; int wheel; const char* label; };
+          const Zone kZones[] = {
+            { 0.82f, 0.62f, 1.00f, 1.00f, SDL_SCANCODE_UNKNOWN, SDL_BUTTON_LEFT, 0, "FIRE" },   // fire
+            { 0.68f, 0.74f, 0.82f, 1.00f, SDL_SCANCODE_SPACE,   0, 0, "JUMP" },                 // jump
+            { 0.88f, 0.30f, 1.00f, 0.55f, SDL_SCANCODE_R,       0, 0, "R" },                 // reload
+            { 0.40f, 0.84f, 0.55f, 1.00f, SDL_SCANCODE_F,       0, 0, "USE" },                 // use
+            { 0.90f, 0.58f, 1.00f, 0.70f, SDL_SCANCODE_C,       0, 0, "C" },                 // crouch
+            { 0.40f, 0.00f, 0.60f, 0.12f, SDL_SCANCODE_UNKNOWN, 0, 1, "NEXT" },                 // next weapon
+            { 0.90f, 0.00f, 1.00f, 0.12f, SDL_SCANCODE_ESCAPE,  0, 0, "ESC" },                 // menu
+          };
+          const int kZoneCount = (int)(sizeof(kZones) / sizeof(kZones[0]));
+
+          enum Role { R_NONE, R_MOVE, R_LOOK, R_ZONE };
+          struct Finger { bool used; SDL_FingerID id; Role role; int zone; float ox, oy, lx, ly; };
+          Finger s_f[6];
+          float s_stick[4]; bool s_stickOn = false;   // origin x,y / current x,y (normalized) for the overlay
+          bool s_moveKey[4];            // W A S D
+          bool s_inject = false;        // our own events pass the filter
+          const SDL_Scancode kMoveKeys[4] = { SDL_SCANCODE_W, SDL_SCANCODE_A, SDL_SCANCODE_S, SDL_SCANCODE_D };
+
+          bool Gameplay() { return SDL_GetRelativeMouseMode() == SDL_TRUE; }
+
+          void Push(SDL_Event& e) { s_inject = true; SDL_PushEvent(&e); s_inject = false; }
+          void Key(SDL_Scancode sc, bool down)
+          {
+            SDL_Event e; SDL_zero(e);
+            e.type = down ? SDL_KEYDOWN : SDL_KEYUP;
+            e.key.state = down ? SDL_PRESSED : SDL_RELEASED;
+            e.key.keysym.scancode = sc;
+            e.key.keysym.sym = SDL_GetKeyFromScancode(sc);
+            Push(e);
+          }
+          void Button(int b, bool down)
+          {
+            SDL_Event e; SDL_zero(e);
+            e.type = down ? SDL_MOUSEBUTTONDOWN : SDL_MOUSEBUTTONUP;
+            e.button.button = (Uint8)b; e.button.state = down ? SDL_PRESSED : SDL_RELEASED; e.button.clicks = 1;
+            Push(e);
+          }
+          void Wheel(int y) { SDL_Event e; SDL_zero(e); e.type = SDL_MOUSEWHEEL; e.wheel.y = y; Push(e); }
+          void Look(float dx, float dy)
+          {
+            SDL_Event e; SDL_zero(e);
+            e.type = SDL_MOUSEMOTION;
+            e.motion.xrel = (Sint32)lroundf(dx); e.motion.yrel = (Sint32)lroundf(dy);
+            if (!e.motion.xrel && !e.motion.yrel) return;
+            Push(e);
+          }
+          void SetMove(int idx, bool on) { if (s_moveKey[idx] != on) { s_moveKey[idx] = on; Key(kMoveKeys[idx], on); } }
+          void ReleaseMove() { for (int i = 0; i < 4; ++i) SetMove(i, false); }
+
+          int FindZone(float x, float y)
+          {
+            for (int i = 0; i < kZoneCount; ++i) if (x >= kZones[i].x0 && x < kZones[i].x1 && y >= kZones[i].y0 && y < kZones[i].y1) return i;
+            return -1;
+          }
+          void ZoneDown(const Zone& z)
+          {
+            if (z.key != SDL_SCANCODE_UNKNOWN) Key(z.key, true);
+            if (z.mouseButton) Button(z.mouseButton, true);
+            if (z.wheel) Wheel(z.wheel);
+          }
+          void ZoneUp(const Zone& z) { if (z.key != SDL_SCANCODE_UNKNOWN) Key(z.key, false); if (z.mouseButton) Button(z.mouseButton, false); }
+
+          void OnFinger(const SDL_TouchFingerEvent& t, int ev)
+          {
+            Finger* f = nullptr;
+            for (Finger& q : s_f) if (q.used && q.id == t.fingerId) f = &q;
+            if (ev == 0)   // down
+            {
+              if (f) return;
+              for (Finger& q : s_f) if (!q.used) { f = &q; break; }
+              if (!f) return;
+              *f = Finger{ true, t.fingerId, R_NONE, -1, t.x, t.y, t.x, t.y };
+              const int z = FindZone(t.x, t.y);
+              if (z >= 0) { f->role = R_ZONE; f->zone = z; ZoneDown(kZones[z]); }
+              else if (t.x < 0.35f) { f->role = R_MOVE; s_stick[0] = s_stick[2] = t.x; s_stick[1] = s_stick[3] = t.y; s_stickOn = true; }
+              else if (t.x > 0.45f) f->role = R_LOOK;
+              return;
+            }
+            if (!f) return;
+            if (ev == 1)   // motion
+            {
+              if (f->role == R_MOVE)
+              {
+                s_stick[2] = t.x; s_stick[3] = t.y;
+                const float dx = t.x - f->ox, dy = t.y - f->oy, dead = 0.035f;
+                SetMove(1, dx < -dead); SetMove(3, dx > dead); SetMove(0, dy < -dead); SetMove(2, dy > dead);
+              }
+              else if (f->role == R_LOOK)
+              {
+                int w = 1, h = 1; if (SDL_Window* win = SDL_GL_GetCurrentWindow()) SDL_GetWindowSize(win, &w, &h);
+                const float sens = 1.6f;
+                Look((t.x - f->lx) * (float)w * sens, (t.y - f->ly) * (float)h * sens);
+                f->lx = t.x; f->ly = t.y;
+              }
+              return;
+            }
+            // up
+            if (f->role == R_MOVE) { ReleaseMove(); s_stickOn = false; }
+            else if (f->role == R_ZONE) ZoneUp(kZones[f->zone]);
+            f->used = false;
+          }
+
+          int SDLCALL Filter(void*, SDL_Event* e)
+          {
+            if (s_inject) return 1;
+            switch (e->type)
+            {
+              case SDL_FINGERDOWN: if (Gameplay()) OnFinger(e->tfinger, 0); return 1;
+              case SDL_FINGERMOTION: if (Gameplay()) OnFinger(e->tfinger, 1); return 1;
+              case SDL_FINGERUP:
+                OnFinger(e->tfinger, 2);   // always: releases keys even if the game left gameplay mode meanwhile
+                return 1;
+              // the synthetic touch->mouse events must not fire the weapon / turn the camera during gameplay
+              case SDL_MOUSEMOTION: return !(Gameplay() && e->motion.which == SDL_TOUCH_MOUSEID);
+              case SDL_MOUSEBUTTONDOWN: case SDL_MOUSEBUTTONUP: return !(Gameplay() && e->button.which == SDL_TOUCH_MOUSEID);
+            }
+            return 1;
+          }
+          } // namespace
+
+          extern "C" void IOSTouch_Install(void)
+          {
+            SDL_SetEventFilter(Filter, nullptr);
+          }
+
+          extern "C" int IOSTouch_Active(void) { return Gameplay() ? 1 : 0; }
+          extern "C" int IOSTouch_ZoneCount(void) { return kZoneCount; }
+          extern "C" const char* IOSTouch_Zone(int i, float* r)
+          {
+            r[0] = kZones[i].x0; r[1] = kZones[i].y0; r[2] = kZones[i].x1; r[3] = kZones[i].y1;
+            bool down = false;
+            for (const Finger& f : s_f) if (f.used && f.role == R_ZONE && f.zone == i) down = true;
+            r[4] = down ? 1.f : 0.f;
+            return kZones[i].label;
+          }
+          extern "C" int IOSTouch_Stick(float* o4) { for (int i = 0; i < 4; ++i) o4[i] = s_stick[i]; return s_stickOn ? 1 : 0; }
+          EOF_FILE_13
+          cat > ios-legacy/port/IOSTouch.h <<'EOF_FILE_14'
+          #pragma once
+          // Touch controls for iPhone/iPad without a MFi pad: the touch screen is turned into the keyboard/mouse events the
+          // engine's CryInput (SDLDevices.cpp) already understands. Menus keep the normal touch->mouse pointer.
+          #ifdef __cplusplus
+          extern "C" {
+          #endif
+          void IOSTouch_Install(void);
+          // Overlay support (GLES2Overlay.cpp): is the touch layout live (gameplay), zone rect {x0,y0,x1,y1,pressed} + label, stick state.
+          int IOSTouch_Active(void);
+          int IOSTouch_ZoneCount(void);
+          const char* IOSTouch_Zone(int i, float* rect5);
+          int IOSTouch_Stick(float* origXY_curXY);
+          #ifdef __cplusplus
+          }
+          #endif
+          EOF_FILE_14
+          cat > ios-legacy/port/PortSamplerStub.cpp <<'EOF_FILE_15'
+          // The Linux sampling profiler (port/platform/PortSampler.cpp) needs perf-style syscalls; iOS gets no-ops.
+          void PortSamplerRegisterRenderThread() {}
+          void PortSamplerPoll() {}
+          EOF_FILE_15
+          cat > ios-legacy/port/ios_paths.h <<'EOF_FILE_16'
+          #pragma once
+          #include <stddef.h>
+          #ifdef __cplusplus
+          extern "C" {
+          #endif
+          void IOS_DocumentsDir(char* out, size_t n);   // <app>/Documents (iTunes File Sharing / Filza visible)
+          void IOS_BundleDir(char* out, size_t n);      // <app>.app
+          unsigned IOS_PhysicalMemoryMB(void);
+          #ifdef __cplusplus
+          }
+          #endif
+          EOF_FILE_16
+          cat > ios-legacy/port/ios_paths.mm <<'EOF_FILE_17'
+          // Documents / bundle folders (needs Foundation; the rest of the port is plain C++).
+          #import <Foundation/Foundation.h>
+          #include "ios_paths.h"
+          #include <string.h>
+
+          static void CopyOut(NSString* s, char* out, size_t n)
+          {
+            const char* c = s ? [s fileSystemRepresentation] : "";
+            strncpy(out, c, n - 1); out[n - 1] = 0;
+          }
+          extern "C" void IOS_DocumentsDir(char* out, size_t n)
+          {
+            @autoreleasepool {
+              NSArray* a = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+              CopyOut(a.count ? a[0] : NSHomeDirectory(), out, n);
+            }
+          }
+          extern "C" void IOS_BundleDir(char* out, size_t n)
+          {
+            @autoreleasepool { CopyOut([[NSBundle mainBundle] resourcePath], out, n); }
+          }
+          extern "C" unsigned IOS_PhysicalMemoryMB(void)
+          {
+            @autoreleasepool { return (unsigned)([NSProcessInfo processInfo].physicalMemory >> 20); }
+          }
+          EOF_FILE_17
+          cat > ios-legacy/resources/Info.plist <<'EOF_FILE_18'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+          	<key>CFBundleDevelopmentRegion</key><string>en</string>
+          	<key>CFBundleExecutable</key><string>FarCry</string>
+          	<key>CFBundleIdentifier</key><string>com.recry.farcry.armv7</string>
+          	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+          	<key>CFBundleName</key><string>Far Cry</string>
+          	<key>CFBundleDisplayName</key><string>Far Cry</string>
+          	<key>CFBundlePackageType</key><string>APPL</string>
+          	<key>CFBundleShortVersionString</key><string>0.1.0</string>
+          	<key>CFBundleVersion</key><string>1</string>
+          	<key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
+          	<key>MinimumOSVersion</key><string>7.0</string>
+          	<key>LSRequiresIPhoneOS</key><true/>
+          	<key>UIRequiredDeviceCapabilities</key><array><string>armv7</string><string>opengles-2</string></array>
+          	<key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
+          	<key>CFBundleIconFiles</key><array><string>Icon-60@2x.png</string><string>Icon-76.png</string><string>Icon-76@2x.png</string></array>
+          	<key>UIPrerenderedIcon</key><true/>
+          	<key>UISupportedInterfaceOrientations</key>
+          	<array><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array>
+          	<key>UISupportedInterfaceOrientations~ipad</key>
+          	<array><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array>
+          	<key>UIStatusBarHidden</key><true/>
+          	<key>UIViewControllerBasedStatusBarAppearance</key><false/>
+          	<key>UIRequiresFullScreen</key><true/>
+          	<key>UIFileSharingEnabled</key><true/>
+          </dict>
+          </plist>
+          EOF_FILE_18
+          cat > ios-legacy/resources/entitlements.plist <<'EOF_FILE_19'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+          	<key>get-task-allow</key>
+          	<true/>
+          </dict>
+          </plist>
+          EOF_FILE_19
+          cat > ios-legacy/scripts/fetch_sdl.sh <<'EOF_FILE_20'
+          #!/usr/bin/env bash
+          # Fetch SDL 2.32.10 into ios-legacy/third_party/SDL and apply the iOS 7 / SDK 9.3 patch.
+          # Usage: fetch_sdl.sh [path/to/SDL2-2.32.10.tar.gz]   (downloads if no tarball is given)
+          set -euo pipefail
+          R="$(cd "$(dirname "$0")/.." && pwd)"
+          VER=2.32.10
+          DEST="$R/third_party/SDL"
+          TAR="${1:-$R/third_party/SDL2-$VER.tar.gz}"
+          mkdir -p "$R/third_party"
+          if [ ! -f "$TAR" ]; then
+            curl -fL "https://github.com/libsdl-org/SDL/releases/download/release-$VER/SDL2-$VER.tar.gz" -o "$TAR"
+          fi
+          rm -rf "$DEST" "$R/third_party/SDL2-$VER"
+          tar -xzf "$TAR" -C "$R/third_party"
+          mv "$R/third_party/SDL2-$VER" "$DEST"
+          patch -d "$DEST" -p1 < "$R/patches/sdl2-ios7.patch"
+          echo "SDL $VER ready (iOS 7 patch applied) at $DEST"
+          EOF_FILE_20
+          cat > ios-legacy/scripts/gen_resources.py <<'EOF_FILE_21'
+          #!/usr/bin/env python3
+          """Generate placeholder icons and black launch images (pure stdlib). Run once; PNGs are committed."""
+          import struct, zlib, sys, os
+          def png(path, w, h, px):
+              raw = b"".join(b"\x00" + b"".join(bytes(px(x, y)) for x in range(w)) for y in range(h))
+              def ch(t, d): return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+              open(path, "wb").write(b"\x89PNG\r\n\x1a\n" + ch(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + ch(b"IDAT", zlib.compress(raw, 9)) + ch(b"IEND", b""))
+          def icon(s):
+              def px(x, y):
+                  b = max(1, s // 16)
+                  if x < b or y < b or x >= s - b or y >= s - b: return (60, 170, 70)
+                  if s * 3 // 8 < y < s * 5 // 8 and s // 6 < x < s * 5 // 6: return (60, 170, 70)   # gold bar
+                  return (12, 30 + 50 * y // s, 12)
+              return px
+          out = sys.argv[1]
+          for n, s in (("Icon-60@2x.png", 120), ("Icon-76.png", 76), ("Icon-76@2x.png", 152)):
+              png(os.path.join(out, n), s, s, icon(s))
+          black = lambda x, y: (0, 0, 0)
+          for n, w, h in (("Default@2x.png", 640, 960), ("Default-568h@2x.png", 640, 1136),
+                          ("Default-Landscape~ipad.png", 1024, 748), ("Default-Landscape@2x~ipad.png", 2048, 1496)):
+              png(os.path.join(out, n), w, h, black)
+          EOF_FILE_21
+          cat > ios-legacy/scripts/package_ios.sh <<'EOF_FILE_22'
+          #!/usr/bin/env bash
+          # Usage: package_ios.sh <build-dir> [out-dir]
+          # -> <out>/FarCry.ipa (ldid fake-signed; for jailbroken / sideloaded iOS 7+ armv7 devices). No game data inside:
+          # copy FCData/, Levels/, Shaders/, Languages/ and game.cfg from your own Far Cry install into the app's
+          # Documents/FarCry folder (File Sharing / Filza / SSH).
+          set -euo pipefail
+          B="${1:?build dir}"; shift
+          OUT="${1:-$B/out}"
+          R="$(cd "$(dirname "$0")/.." && pwd)"
+          BIN="$B/FarCry"; [ -f "$BIN" ] || { echo "no $BIN"; exit 1; }
+          rm -rf "$OUT/Payload"; APP="$OUT/Payload/FarCry.app"; mkdir -p "$APP"
+          cp "$BIN" "$APP/FarCry"
+          cp "$R/resources/Info.plist" "$APP/"
+          find "$R/resources" -maxdepth 1 -name '*.png' -exec cp {} "$APP/" \;
+          cp "$R/../port/presets/handheld.cfg" "$APP/handheld.cfg"
+          LDID="${LDID:-$(command -v ldid || ls "${THEOS:-/nonexistent}"/toolchain/linux/iphone/bin/ldid 2>/dev/null || true)}"
+          if [ -n "$LDID" ]; then "$LDID" -S"$R/resources/entitlements.plist" "$APP/FarCry"; else echo "warning: ldid not found, binary unsigned"; fi
+          (cd "$OUT" && rm -f FarCry.ipa && zip -qr FarCry.ipa Payload)
+          echo "built $OUT/FarCry.ipa"
+          EOF_FILE_22
+          cat > ios-legacy/scripts/patch_engine.py <<'EOF_FILE_23'
+          #!/usr/bin/env python3
+          """Apply the iOS 7 / ES 2.0 source patches to a RECry checkout.
+
+              python3 -I ios-legacy/scripts/patch_engine.py <repo-root>
+
+          Every edit is an exact-once anchor replacement guarded by FARCRY_IOS_GLES2 / __APPLE__, so the Linux (GLES3) build of the
+          same sources is unchanged. The script is idempotent and aborts loudly if an anchor is missing (RECry changed upstream).
+          """
+          import os, sys
+
+          root = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else ".")
+          MARK = "FARCRY_IOS_GLES2"
+          changed = []
+
+
+          def patch(rel, edits, include_after=None):
+              path = os.path.join(root, rel)
+              with open(path, encoding="utf-8", errors="surrogateescape", newline="") as f:
+                  src = f.read()
+              crlf = "\r\n" in src
+              if crlf:
+                  src = src.replace("\r\n", "\n")
+              if MARK in src or "/* ios7 */" in src:
+                  print(f"  {rel}: already patched")
+                  return
+              for i, (old, new) in enumerate(edits):
+                  n = src.count(old)
+                  if n != 1:
+                      sys.exit(f"{rel}: edit #{i + 1}: anchor found {n} times (need exactly 1):\n{old}")
+                  src = src.replace(old, new)
+              if crlf:
+                  src = src.replace("\n", "\r\n")
+              with open(path, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
+                  f.write(src)
+              changed.append(rel)
+              print(f"  {rel}: {len(edits)} edit(s)")
+
+
+          GL = "RenderDll/XRenderGLES3/"
+
+          # ------------------------------------------------------------------ Win32 shim: GetModuleFileName without /proc
+          patch("port/shim/port_win32.h", [(
+              """inline DWORD GetModuleFileName(void*, char* buf, DWORD n)
+          {
+            ssize_t r = readlink("/proc/self/exe", buf, n - 1);""",
+              """#if defined(__APPLE__) /* ios7 */
+          #include <mach-o/dyld.h>
+          inline DWORD GetModuleFileName(void*, char* buf, DWORD n)
+          {
+            uint32_t sz = (uint32_t)n;
+            if (_NSGetExecutablePath(buf, &sz) != 0) { if (n) buf[0] = 0; return 0; }
+            return (DWORD)strlen(buf);
+          }
+          #else
+          inline DWORD GetModuleFileName(void*, char* buf, DWORD n)
+          {
+            ssize_t r = readlink("/proc/self/exe", buf, n - 1);"""),
+              ("""  buf[r] = 0;
+            return (DWORD)r;
+          }
+          inline DWORD GetTickCount()""",
+               """  buf[r] = 0;
+            return (DWORD)r;
+          }
+          #endif
+          inline DWORD GetTickCount()""")])
+
+          # ------------------------------------------------------------------ GL function loading
+          patch(GL + "GLRCore.cpp", [
+              ('#include "GLRCore.h"\n', '#include "GLRCore.h"\n#ifdef FARCRY_IOS_GLES2\n#include "GLES2Shim.h"\n#endif\n'),
+              ('#define GLR_LOAD(n) gl.n = (decltype(gl.n))SDL_GL_GetProcAddress(#n); if (!gl.n) { Log("GLR: missing driver entry point %s", #n); ok = false; }\n',
+               '#ifdef FARCRY_IOS_GLES2\n'
+               '  // ES 2.0: VAO via OES_vertex_array_object, DrawRangeElements -> DrawElements; map/fence/program-binary are optional.\n'
+               '#define GLR_LOAD(n) gl.n = (decltype(gl.n))GLES2Shim_GetProc(#n); if (!gl.n) { if (GLES2Shim_IsOptional(#n)) Log("GLR: ES2: optional entry point %s not available", #n); else { Log("GLR: missing driver entry point %s", #n); ok = false; } }\n'
+               '#else\n'
+               '#define GLR_LOAD(n) gl.n = (decltype(gl.n))SDL_GL_GetProcAddress(#n); if (!gl.n) { Log("GLR: missing driver entry point %s", #n); ok = false; }\n'
+               '#endif\n'),
+          ])
+
+          # ------------------------------------------------------------------ shader programs
+          patch(GL + "GLRPrograms.cpp", [
+              ('GLuint Compile(GLenum type, const std::string& src, const char* name)\n{\n  GLuint sh = gl.glCreateShader(type);\n  const char* p = src.c_str();\n',
+               'GLuint Compile(GLenum type, const std::string& src, const char* name)\n{\n'
+               '#ifdef FARCRY_IOS_GLES2\n'
+               '  std::string es2, es2err;\n'
+               '  if (!GLES2Shim_DowngradeShader(src, type == GL_VERTEX_SHADER, es2, &es2err))\n'
+               '  { Log("GLR: %s: GLSL ES 1.00 conversion failed: %s", name, es2err.c_str()); return 0; }\n'
+               '  GLuint sh = gl.glCreateShader(type);\n  const char* p = es2.c_str();\n'
+               '#else\n'
+               '  GLuint sh = gl.glCreateShader(type);\n  const char* p = src.c_str();\n'
+               '#endif\n'),
+              ('  if (!dir.empty()) snprintf(path, sizeof(path), "%s/%016llx.bin", dir.c_str(), (unsigned long long)h);\n',
+               '  // no program binary cache without GL_OES_get_program_binary (not on the SGX GPUs of iOS 7 devices)\n'
+               '  if (!dir.empty() && gl.glProgramBinary && gl.glGetProgramBinary && gl.glProgramParameteri) snprintf(path, sizeof(path), "%s/%016llx.bin", dir.c_str(), (unsigned long long)h);\n'),
+              ('  gl.glUseProgram(p.prog);\n  for (int u = 0; u < 4; ++u)\n  {\n    char b[32];\n',
+               '  gl.glUseProgram(p.prog);\n'
+               '#ifdef FARCRY_IOS_GLES2\n'
+               '  { // texRECT() helpers divide by the render size (ES 2.0 has no textureSize())\n'
+               '    const GLint r = gl.glGetUniformLocation(p.prog, "uRectSize");\n'
+               '    if (r >= 0) { float v[2]; GLES2Shim_GetRectSize(&v[0], &v[1]); gl.glUniform2fv(r, 1, v); }\n'
+               '  }\n'
+               '#endif\n'
+               '  for (int u = 0; u < 4; ++u)\n  {\n    char b[32];\n'),
+          ])
+          # GLES2Shim.h include for GLRPrograms.cpp: after its own header include
+          with open(os.path.join(root, GL + "GLRPrograms.cpp"), encoding="utf-8", errors="surrogateescape", newline="") as f:
+              _s = f.read()
+          if "GLES2Shim.h" not in _s:
+              nl = "\r\n" if "\r\n" in _s else "\n"
+              k = _s.index('#include "GLRCore.h"')
+              e = _s.index("\n", k) + 1
+              _s = _s[:e] + '#ifdef FARCRY_IOS_GLES2' + nl + '#include "GLES2Shim.h"' + nl + '#endif' + nl + _s[e:]
+              with open(os.path.join(root, GL + "GLRPrograms.cpp"), "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
+                  f.write(_s)
+              print("  GLRPrograms.cpp: include added")
+
+          # ------------------------------------------------------------------ window / context / present
+          patch(GL + "GLSystem.cpp", [
+              ('      SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);\n      SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);\n',
+               '#ifdef FARCRY_IOS_GLES2\n'
+               '      SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);   // A5/A6 (the iOS 7 armv7 devices) are ES 2.0 only\n'
+               '      SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);\n'
+               '#else\n'
+               '      SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);\n      SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);\n'
+               '#endif\n'),
+              ('static void GLES3_SceneSetup(int w, int h, int dw, int dh)\n{\n  const char* force = getenv("FARCRY_GLES3_FORCE_FBO");\n  if ((w == dw && h == dh) && !force)\n    return;\n',
+               'static void GLES3_SceneSetup(int w, int h, int dw, int dh)\n{\n'
+               '#ifdef FARCRY_IOS_GLES2\n  GLES2Shim_SetRectSize(w, h);\n#endif\n'
+               '  const char* force = getenv("FARCRY_GLES3_FORCE_FBO");\n  if ((w == dw && h == dh) && !force)\n    return;\n'
+               '#ifdef FARCRY_IOS_GLES2\n'
+               '  { // ES 2.0: texture-backed scene FBO + textured-quad scaling (GLES2Present.cpp), no glBlitFramebuffer\n'
+               '    s_bindFramebuffer = (PFNBindObj)SDL_GL_GetProcAddress("glBindFramebuffer");\n'
+               '    s_scene.fbo = GLES2Present_Create(g_GLES3Window, w, h);\n'
+               '    if (!s_scene.fbo) { iLog->Log("Warning: offscreen framebuffer %dx%d unavailable; drawing to the window", w, h); return; }\n'
+               '    s_bindFramebuffer(GL_FRAMEBUFFER, s_scene.fbo);\n'
+               '    typedef void (APIENTRY *PRect)(GLint, GLint, GLsizei, GLsizei);\n'
+               '    if (PRect vp = (PRect)SDL_GL_GetProcAddress("glViewport")) vp(0, 0, w, h);\n'
+               '    if (PRect sc = (PRect)SDL_GL_GetProcAddress("glScissor")) sc(0, 0, w, h);\n'
+               '    const char* sm = getenv("FARCRY_SCALE");\n'
+               '    s_scene.w = w; s_scene.h = h; s_scene.dw = dw; s_scene.dh = dh;\n'
+               '    s_sceneReadW = w; s_sceneReadH = h;\n'
+               '    s_scene.stretch = sm && !strcmp(sm, "stretch");\n'
+               '    iLog->Log("GLES2 render %dx%d scaled to screen %dx%d (%s)", w, h, dw, dh, s_scene.stretch ? "stretch" : "fit");\n'
+               '    return;\n'
+               '  }\n'
+               '#endif\n'),
+              ('static void GLES3_ScenePresent()\n{\n  if (!s_scene.fbo)\n    return;\n',
+               'static void GLES3_ScenePresent()\n{\n  if (!s_scene.fbo)\n    return;\n'
+               '#ifdef FARCRY_IOS_GLES2\n'
+               '  {\n'
+               '    int x0 = 0, y0 = 0, x1 = s_scene.dw, y1 = s_scene.dh;\n'
+               '    if (!s_scene.stretch)\n'
+               '    {\n'
+               '      if ((long)s_scene.dw * s_scene.h > (long)s_scene.dh * s_scene.w)\n'
+               '      { const int vw = (int)((long)s_scene.dh * s_scene.w / s_scene.h); x0 = (s_scene.dw - vw) / 2; x1 = x0 + vw; }\n'
+               '      else\n'
+               '      { const int vh = (int)((long)s_scene.dw * s_scene.h / s_scene.w); y0 = (s_scene.dh - vh) / 2; y1 = y0 + vh; }\n'
+               '    }\n'
+               '    GLES2Present_Draw(x0, y0, x1, y1, !((x1 - x0) == s_scene.w && (y1 - y0) == s_scene.h));\n'
+               '    return;\n'
+               '  }\n'
+               '#endif\n'),
+          ])
+          with open(os.path.join(root, GL + "GLSystem.cpp"), encoding="utf-8", errors="surrogateescape", newline="") as f:
+              _s = f.read()
+          if "GLES2Present.h" not in _s:
+              nl = "\r\n" if "\r\n" in _s else "\n"
+              k = _s.index("#include")
+              _s = _s[:k] + '#ifdef FARCRY_IOS_GLES2' + nl + '#include "GLES2Shim.h"' + nl + '#include "GLES2Present.h"' + nl + '#endif' + nl + _s[k:]
+              with open(os.path.join(root, GL + "GLSystem.cpp"), "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
+                  f.write(_s)
+              print("  GLSystem.cpp: includes added")
+
+          # ------------------------------------------------------------------ textures: no swizzle / 3D-texture parameters on ES 2.0
+          patch(GL + "GLTexUpload.cpp", [
+              ('    case GL_TEXTURE_MIN_LOD: case GL_TEXTURE_MAX_LOD: case GL_TEXTURE_BASE_LEVEL: case GL_TEXTURE_MAX_LEVEL:\n'
+               '    case GL_TEXTURE_COMPARE_MODE: case GL_TEXTURE_COMPARE_FUNC: case D_TEXTURE_MAX_ANISOTROPY:\n'
+               '    case GL_TEXTURE_SWIZZLE_R: case GL_TEXTURE_SWIZZLE_G: case GL_TEXTURE_SWIZZLE_B: case GL_TEXTURE_SWIZZLE_A:\n'
+               '      return true;\n',
+               '#ifdef FARCRY_IOS_GLES2\n'
+               '    case D_TEXTURE_MAX_ANISOTROPY: return true;   // EXT_texture_filter_anisotropic; everything else below is ES 3.0\n'
+               '#else\n'
+               '    case GL_TEXTURE_MIN_LOD: case GL_TEXTURE_MAX_LOD: case GL_TEXTURE_BASE_LEVEL: case GL_TEXTURE_MAX_LEVEL:\n'
+               '    case GL_TEXTURE_COMPARE_MODE: case GL_TEXTURE_COMPARE_FUNC: case D_TEXTURE_MAX_ANISOTROPY:\n'
+               '    case GL_TEXTURE_SWIZZLE_R: case GL_TEXTURE_SWIZZLE_G: case GL_TEXTURE_SWIZZLE_B: case GL_TEXTURE_SWIZZLE_A:\n'
+               '      return true;\n'
+               '#endif\n'),
+              ('  pixels = ConvertUpload(internal, format, type, w, h, pixels, alphaOnly, intensity);\n  r_glTexImage2D(target, level, internal, w, h, 0, format, type, pixels);\n',
+               '  pixels = ConvertUpload(internal, format, type, w, h, pixels, alphaOnly, intensity);\n'
+               '#ifdef FARCRY_IOS_GLES2\n'
+               '  if ((alphaOnly || intensity) && type == GL_UNSIGNED_BYTE)\n'
+               '  { // ES 2.0 has no texture swizzle: store ALPHA as (1,1,1,a) and INTENSITY as (i,i,i,i) in RGBA\n'
+               '    static std::vector<unsigned char> s_swz;\n'
+               '    if (pixels)\n'
+               '    {\n'
+               '      const unsigned char* sp = (const unsigned char*)pixels;\n'
+               '      s_swz.resize((size_t)w * h * 4);\n'
+               '      for (size_t n = 0, cnt = (size_t)w * h; n < cnt; ++n)\n'
+               '      { const unsigned char v = sp[n]; s_swz[n*4] = s_swz[n*4+1] = s_swz[n*4+2] = alphaOnly ? 255 : v; s_swz[n*4+3] = v; }\n'
+               '      pixels = s_swz.data();\n'
+               '    }\n'
+               '    internal = format = GL_RGBA; alphaOnly = intensity = false;\n'
+               '  }\n'
+               '#endif\n'
+               '  r_glTexImage2D(target, level, internal, w, h, 0, format, type, pixels);\n'),
+          ])
+
+
+          # ------------------------------------------------------------------ on-screen touch buttons (drawn right before the swap)
+          _p = os.path.join(root, GL + "GLSystem.cpp")
+          with open(_p, encoding="utf-8", errors="surrogateescape", newline="") as f:
+              _s = f.read()
+          if "GLES2Overlay" not in _s:
+              nl = "\r\n" if "\r\n" in _s else "\n"
+              a = "  SDL_GL_SwapWindow(g_GLES3Window);" + nl + "  GLES3_SceneRebind();"
+              if _s.count(a) != 1:
+                  sys.exit("GLSystem.cpp: swap anchor not found exactly once")
+              _s = _s.replace(a, "#ifdef FARCRY_IOS_GLES2" + nl + "  GLES2Overlay_Draw(g_GLES3Window);" + nl + "#endif" + nl + a)
+              k = _s.index('#include "GLES2Present.h"')
+              e = k + len('#include "GLES2Present.h"')
+              _s = _s[:e] + nl + '#include "GLES2Overlay.h"' + _s[e:]
+              with open(_p, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
+                  f.write(_s)
+              print("  GLSystem.cpp: overlay hook added")
+
+          print("patched files:", ", ".join(changed) if changed else "none (already patched)")
+          EOF_FILE_23
+          cat > ios-legacy/shim/ios_compat.h <<'EOF_FILE_24'
+          // Force-included (-include) into every engine translation unit of the iOS 7 build.
+          // The iPhoneOS 9.3 SDK predates clock_gettime() (iOS 10) and a few Linux-only headers the engine pulls in.
+          #pragma once
+          #if defined(__APPLE__)
+          #include <time.h>
+          #include <sys/time.h>
+          #include <mach/mach.h>
+          #include <mach/mach_time.h>
+          #include <pthread.h>
+          #include <stdint.h>
+
+          #ifndef CLOCK_MONOTONIC     // SDK without <time.h> clock_gettime (iOS < 10)
+          #define CLOCK_REALTIME            0
+          #define CLOCK_MONOTONIC           6
+          #define CLOCK_MONOTONIC_RAW       4
+          #define CLOCK_THREAD_CPUTIME_ID  16
+          typedef int clockid_t;
+          #ifdef __cplusplus
+          extern "C" {
+          #endif
+          static inline int clock_gettime(clockid_t id, struct timespec* ts)
+          {
+            if (id == CLOCK_REALTIME)
+            {
+              struct timeval tv; gettimeofday(&tv, 0);
+              ts->tv_sec = tv.tv_sec; ts->tv_nsec = tv.tv_usec * 1000;
+              return 0;
+            }
+            if (id == CLOCK_THREAD_CPUTIME_ID)
+            {
+              thread_basic_info_data_t info; mach_msg_type_number_t n = THREAD_BASIC_INFO_COUNT;
+              mach_port_t th = mach_thread_self();
+              kern_return_t kr = thread_info(th, THREAD_BASIC_INFO, (thread_info_t)&info, &n);
+              mach_port_deallocate(mach_task_self(), th);
+              if (kr != KERN_SUCCESS) { ts->tv_sec = ts->tv_nsec = 0; return -1; }
+              const int64_t us = (int64_t)(info.user_time.seconds + info.system_time.seconds) * 1000000 + info.user_time.microseconds + info.system_time.microseconds;
+              ts->tv_sec = (time_t)(us / 1000000); ts->tv_nsec = (long)(us % 1000000) * 1000;
+              return 0;
+            }
+            static mach_timebase_info_data_t tb;
+            if (!tb.denom) mach_timebase_info(&tb);
+            const uint64_t t = mach_absolute_time() * tb.numer / tb.denom;   // ns
+            ts->tv_sec = (time_t)(t / 1000000000ull); ts->tv_nsec = (long)(t % 1000000000ull);
+            return 0;
+          }
+          #ifdef __cplusplus
+          }
+          #endif
+          #endif // CLOCK_MONOTONIC
+          #endif // __APPLE__
+          EOF_FILE_24
+          cat > ios-legacy/shim/malloc_compat/malloc.h <<'EOF_FILE_25'
+          // <malloc.h> does not exist on Darwin; the engine includes it for malloc/free/alloca.
+          #pragma once
+          #include <stdlib.h>
+          #include <malloc/malloc.h>
+          #include <alloca.h>
+          EOF_FILE_25
+          cat > ios-legacy/shim/sys/sysinfo.h <<'EOF_FILE_26'
+          // Minimal Linux <sys/sysinfo.h> for Darwin: the engine only reads totalram * mem_unit (GetSystemMem script call).
+          #pragma once
+          #include <sys/types.h>
+          #include <sys/sysctl.h>
+          #include <string.h>
+          struct sysinfo { unsigned long uptime; unsigned long totalram; unsigned long freeram; unsigned long mem_unit; };
+          static inline int sysinfo(struct sysinfo* si)
+          {
+            uint64_t mem = 0; size_t len = sizeof(mem);
+            int mib[2] = { CTL_HW, HW_MEMSIZE };
+            memset(si, 0, sizeof(*si));
+            if (sysctl(mib, 2, &mem, &len, 0, 0) != 0 || !mem)
+            {
+              uint32_t m32 = 0; len = sizeof(m32); mib[1] = HW_PHYSMEM;   // HW_MEMSIZE is missing on some 32-bit kernels
+              if (sysctl(mib, 2, &m32, &len, 0, 0) != 0) return -1;
+              mem = m32;
+            }
+            si->totalram = (unsigned long)(mem >> 10); si->freeram = si->totalram / 2; si->mem_unit = 1024;
+            return 0;
+          }
+          EOF_FILE_26
+          cat > ios-legacy/tests/shim_test.cpp <<'EOF_FILE_27'
+          // Host test for GLES2Shim_DowngradeShader:  g++ -std=c++11 -I../port shim_test.cpp ../port/GLES2Shim.cpp -o shim_test && ./shim_test
+          #include "GLES2Shim.h"
+          #include <stdio.h>
+          #include <string>
+          extern "C" void* SDL_GL_GetProcAddress(const char*) { return nullptr; }
+          static int fails = 0;
+          #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); ++fails; } } while (0)
+          static bool has(const std::string& s, const char* p) { return s.find(p) != std::string::npos; }
+
+          int main()
+          {
+            std::string o, e;
+            // fixed-function style vertex shader
+            const char* vs =
+              "#version 300 es\n"
+              "in vec4 aPos; in vec4 aColor; in vec3 aNormal;\n"
+              "uniform mat4 uMV; uniform mat4 uP;\n"
+              "out mediump vec4 vColor; out highp float vFogDist;\n"
+              "out highp vec4 vTex0;\n"
+              "float helper(in float a, out float b) { b = a; return a; }\n"
+              "void main() { gl_Position = uP * uMV * aPos; vColor = aColor; vFogDist = 0.0; vTex0 = aPos; }\n";
+            CHECK(GLES2Shim_DowngradeShader(vs, true, o, &e));
+            CHECK(!has(o, "#version"));
+            CHECK(has(o, "attribute vec4 aPos; attribute vec4 aColor; attribute vec3 aNormal;"));
+            CHECK(has(o, "varying mediump vec4 vColor; varying highp float vFogDist;"));
+            CHECK(has(o, "varying highp vec4 vTex0;"));
+            CHECK(has(o, "float helper(in float a, out float b)"));   // function parameter qualifiers untouched
+
+            // fragment shader: 2D + cube + proj + Cg prelude helpers (same parameter name 's' for both sampler types)
+            const char* fs =
+              "#version 300 es\n"
+              "precision mediump float;\n"
+              "in mediump vec4 vColor; in highp float vFogDist;\n"
+              "in highp vec4 vTex0; uniform sampler2D uTex0; uniform samplerCube uTex1;\n"
+              "out vec4 oColor;\n"
+              "#define CGC true\n"
+              "vec4 tex2D(sampler2D s, vec2 t) { return texture(s, t); }\n"
+              "vec4 texCUBE(samplerCube s, vec3 t) { return texture(s, t); }\n"
+              "vec4 texRECT(sampler2D s, vec2 t) { return texture(s, t / vec2(textureSize(s, 0))); }\n"
+              "void main() {\n"
+              "  vec4 a = textureProj(uTex0, vTex0.xyw);\n"
+              "  vec4 b = texture(uTex1, vTex0.xyz);\n"
+              "  vec4 c = textureLod(uTex0, vTex0.xy, 0.0);\n"
+              "  oColor = a + b + c + vColor;\n"
+              "}\n";
+            CHECK(GLES2Shim_DowngradeShader(fs, false, o, &e));
+            CHECK(has(o, "varying mediump vec4 vColor;"));
+            CHECK(!has(o, "out vec4 oColor"));
+            CHECK(has(o, "gl_FragColor = a + b + c + vColor;"));
+            CHECK(has(o, "vec4 tex2D(sampler2D s, vec2 t) { return texture2D(s, t); }"));
+            CHECK(has(o, "vec4 texCUBE(samplerCube s, vec3 t) { return textureCube(s, t); }"));
+            CHECK(has(o, "texture2DProj(uTex0"));
+            CHECK(has(o, "textureCube(uTex1"));
+            CHECK(has(o, "texture2DLodEXT(uTex0"));
+            CHECK(has(o, "#extension GL_EXT_shader_texture_lod : enable"));
+            CHECK(has(o, "uniform highp vec2 uRectSize;"));
+            CHECK(has(o, "t / vec2(uRectSize)"));
+            CHECK(has(o, "#define CGC true"));
+            CHECK(o.find("#extension") < o.find("precision"));   // extension directive before any real token
+
+            // errors
+            CHECK(!GLES2Shim_DowngradeShader("#version 300 es\nprecision mediump float;\nout vec4 a; out vec4 b;\nvoid main(){a=b=vec4(1.0);}\n", false, o, &e));
+            CHECK(!GLES2Shim_DowngradeShader("#version 300 es\nin ivec2 aIdx;\nvoid main(){gl_Position=vec4(float(aIdx.x));}\n", true, o, &e));
+
+            // identifiers that merely contain the words are left alone
+            CHECK(GLES2Shim_DowngradeShader("precision mediump float;\nuniform vec4 info; vec4 outline(vec4 in_) { return in_; }\nvoid main(){ gl_FragColor = outline(info); }\n", false, o, &e));
+            CHECK(has(o, "vec4 outline(vec4 in_)"));
+            CHECK(has(o, "uniform vec4 info;"));
+
+            printf(fails ? "%d FAILED\n" : "all ok\n", fails);
+            return fails != 0;
+          }
+          EOF_FILE_27
+          chmod +x ios-legacy/scripts/*.sh
+      - name: Self-test GLSL ES 1.00 shader converter (host)
+        run: |
+          set -euo pipefail
+          cd ios-legacy/tests
+          g++ -std=c++11 -Wall -I../port shim_test.cpp ../port/GLES2Shim.cpp -o /tmp/shim_test
+          /tmp/shim_test
+      - name: Patch engine sources (ES2 + Darwin)
+        run: python3 -I ios-legacy/scripts/patch_engine.py "$GITHUB_WORKSPACE"
+
+      - name: Theos + toolchain + iPhoneOS 9.3 SDK
+        run: |
+          set -euo pipefail
+          export THEOS="$GITHUB_WORKSPACE/theos"
+          git clone --recursive https://github.com/theos/theos.git "$THEOS"
+          mkdir -p "$THEOS/toolchain/linux/iphone" "$THEOS/sdks"
+          curl -fsSL "https://github.com/L1ghtmann/llvm-project/releases/download/main-update_3-eabca92/iOSToolchain-x86_64.tar.xz" -o /tmp/tc.tar.xz
+          tar -xf /tmp/tc.tar.xz -C "$THEOS/toolchain"
+          curl -fsSL -o /tmp/sdk.tbz2 "https://raw.githubusercontent.com/Sn0wCooder/theos-sdks/master/iPhoneOS9.3.sdk.tbz2"
+          tar -xjf /tmp/sdk.tbz2 -C "$THEOS/sdks"
+          SDK="$THEOS/sdks/iPhoneOS9.3.sdk"
+          for fw in "$SDK"/System/Library/Frameworks/*.framework; do
+            [ -f "$fw/module.map" ] && { mkdir -p "$fw/Modules"; mv "$fw/module.map" "$fw/Modules/module.modulemap"; }
+          done
+          find "$SDK/usr/include" -name module.map | while read -r m; do mv "$m" "$(dirname "$m")/module.modulemap"; done
+          TB="$THEOS/toolchain/linux/iphone/bin"
+          [ -e "$TB/aarch64-apple-darwin14-ranlib" ] || ln -sf "$TB/llvm-ranlib" "$TB/aarch64-apple-darwin14-ranlib" 2>/dev/null || true
+          # toolchain libc++ 19 headers need a __config_site (the SDK 9.3 tarball has no libc++ headers)
+          CS="$TB/../include/c++/v1/__config_site"
+          if [ -d "$SDK/usr/include/c++/v1" ]; then echo "SDK libc++ headers: ok"
+          elif [ ! -f "$CS" ]; then
+            FOUND="$(find "$THEOS/toolchain" -name '__config_site' 2>/dev/null | head -n1)"
+            if [ -n "$FOUND" ]; then cp "$FOUND" "$CS"; else
+              cat > "$CS" <<'EOF_CS'
+          #ifndef _LIBCPP_CONFIG_SITE
+          #define _LIBCPP_CONFIG_SITE
+          #define _LIBCPP_ABI_VERSION 1
+          #define _LIBCPP_ABI_NAMESPACE __1
+          #define _LIBCPP_HAS_THREAD_API_PTHREAD 1
+          #define _LIBCPP_HARDENING_MODE_DEFAULT _LIBCPP_HARDENING_MODE_NONE
+          #define _LIBCPP_PSTL_BACKEND_SERIAL 1
+          #endif
+          EOF_CS
+            fi
+          fi
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+      - name: Fetch + patch SDL2
+        run: ios-legacy/scripts/fetch_sdl.sh
+      - name: Generate icons / launch images
+        run: python3 -I ios-legacy/scripts/gen_resources.py ios-legacy/resources
+      - name: Configure
+        run: |
+          set -o pipefail
+          cmake -S "$GITHUB_WORKSPACE/ios-legacy" -B "$GITHUB_WORKSPACE/build" -G Ninja -DCMAKE_MAKE_PROGRAM="$(command -v ninja)" \
+            -DCMAKE_TOOLCHAIN_FILE="$GITHUB_WORKSPACE/ios-legacy/cmake/ios-armv7-toolchain.cmake" 2>&1 | tee build-configure.log || {
+            tail -n 120 build/CMakeFiles/CMakeError.log || true; exit 1; }
+      - name: Build
+        run: |
+          set -o pipefail
+          # -k 0: keep going so one run shows every clang/ES2 porting error at once
+          cmake --build build -j"$(nproc)" -- -k 0 2>&1 | tee build-make.log
+          cp build/FarCry.map build-link-map.log 2>/dev/null || true
+      - name: Verify Mach-O is armv7
+        run: |
+          file build/FarCry || true
+          "$THEOS"/toolchain/linux/iphone/bin/*otool* -hv build/FarCry | head || true
+      - name: Package IPA (no game data inside)
+        run: ios-legacy/scripts/package_ios.sh build build/out
+      - uses: actions/upload-artifact@v4
+        with: { name: FarCry-armv7-iOS7-ipa, path: build/out/FarCry.ipa, if-no-files-found: error }
+      - name: Package .deb (jailbreak)
+        run: |
+          set -euo pipefail
+          D=build/out/deb; rm -rf "$D"; mkdir -p "$D/DEBIAN" "$D/Applications"
+          cp -a build/out/Payload/FarCry.app "$D/Applications/"
+          chmod 755 "$D/Applications/FarCry.app/FarCry"
+          printf 'Package: com.recry.farcry.armv7\nName: Far Cry (armv7)\nVersion: 0.1.0\nArchitecture: iphoneos-arm\nDescription: Far Cry (RECry engine) for iOS 7+ armv7, GLES2\nMaintainer: recry-ios\nSection: Games\nDepends: firmware (>= 7.0)\n' > "$D/DEBIAN/control"
+          printf '#!/bin/sh\n(uicache -p /Applications/FarCry.app || uicache) >/dev/null 2>&1 || true\nexit 0\n' > "$D/DEBIAN/postinst"
+          chmod 755 "$D/DEBIAN/postinst"
+          dpkg-deb --root-owner-group -Zgzip -b "$D" build/out/FarCry_0.1.0_iphoneos-arm.deb
+      - uses: actions/upload-artifact@v4
+        with: { name: FarCry-armv7-iOS7-deb, path: build/out/FarCry_0.1.0_iphoneos-arm.deb, if-no-files-found: error }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: build-logs, path: "build-*.log", if-no-files-found: ignore }
